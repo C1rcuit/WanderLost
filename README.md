@@ -6,9 +6,9 @@ A self-hosted trip planner. It shows your own trips and bookings and nothing els
 by day, a map of every stop, flights, reservations, documents and photos. Every field is
 editable in the browser, and all of your data is plain files in one directory that you choose.
 
-- No accounts or hosted services, and no API key needed. The map uses
-  [Leaflet](https://leafletjs.com/) (bundled) with OpenStreetMap tiles, plus keyless dark and
-  satellite layers.
+- No hosted services and no API key needed: accounts, sign-in and sharing are the app's own.
+  The maps use [Leaflet](https://leafletjs.com/) and [MapLibre GL](https://maplibre.org/)
+  (both bundled) with OpenStreetMap tiles, plus keyless dark and satellite layers.
 - One small Python server using only the standard library. There is no build step.
 - No recommendations, ads, search or "explore" features.
 - It keeps itself current on its own: a built-in scheduler refreshes exchange rates and fills in
@@ -29,17 +29,6 @@ data. Review it yourself first, and keep backups of anything it holds.
 
 ## Features
 
-- **Trips list.** Each trip shows a large cover, its dates and a short summary.
-- **Automatic cover.** When a trip is created, the app looks up one landscape photo of the place
-  its name describes ("Trip to Japan 2027" searches for *Japan*; "Italy & Greece" for *Italy
-  Greece*, then *Italy*) on Wikimedia Commons (no key; openly licensed), downloads it into the
-  trip's own images folder 1920 px wide (a standard Wikimedia size), and makes it the cover. It is only a starting
-  default: it is set only while the trip has no cover, never over one you chose, and *Replace
-  cover* / *Remove cover* work on it as on any other. The photo's creator, licence and Commons
-  page are kept with it and shown under it when the cover is opened. Creating the trip never
-  waits for the search: nothing found, a network error or an unsuitable picture just leaves the
-  trip without a cover. Portrait, small and panorama-strip pictures are skipped. The trip's name
-  is sent to Wikimedia; `WANDERLOST_AUTO_COVER=off` turns this off.
 - **Trip view.** The trip's cover runs across the top as a wide hero band, with the name, dates
   and summary over it (a gradient in the accent colour when there is no cover). The itinerary is on the left and a large map is on the right. Drag the divider
   to resize the map. Double-click the divider, or use *Minimise map*, to fold the map away.
@@ -73,50 +62,16 @@ data. Review it yourself first, and keep backups of anything it holds.
   photos and documents, all with new ids and their own file copies) right after it. *Shift
   dates…* under *Trip Functions* moves the trip's dates, every day, flight and reservation by a
   number of days, earlier or later.
-- **Export, import and backup.** *Export ZIP* under a trip's *Trip Functions* downloads the whole trip
-  (`trip.json`, photos and documents) as one ZIP. *Import trip…* on the trips list adds a trip
-  from such a ZIP; an existing trip is never replaced (a clash gets a new slug, `-2`, `-3`…).
-  *Settings → Data → Download full backup* downloads the whole data folder as one dated ZIP. See
-  [Export, import and backup](#export-import-and-backup).
-- **Search.** The box in the top bar (or press `/`) searches every trip at once: entry titles,
-  place names, towns, addresses, notes, descriptions, tags, categories and confirmation numbers,
-  plus day titles and notes, flights, reservations and the trips' own name, summary and notes.
-  Matching ignores case and accents (`zurich` finds *Zürich*). Results are grouped by trip, each
-  with the matched field and a short excerpt; choosing one opens the trip and brings that entry,
-  day, flight or reservation into view, pulsing, as *Show in list* does.
-- **Add to calendar.** *Add to calendar (.ics)* under a trip's *Trip Functions* downloads the trip as an
-  iCalendar file for any calendar app. Entries with a time are timed events (to their end time,
-  if set); entries without one are all-day events on their day; flights run from departure to
-  arrival; reservations with dates are all-day events from their first to their last day. Times
-  are written as the place's wall-clock time with no time zone ("floating"), exactly as typed, so
-  09:00 shows as 09:00 in any calendar. Ideas and entries on undated days are left out.
-  Re-importing the file updates the same events rather than adding copies.
-- **Stats.** A strip atop the trips list counts the trips, the countries in their itineraries
-  (from entries' country codes, which place search fills in), the days on the road (every trip
-  from first to last day, past and planned), the countdown to the next departure (or the day of
-  a trip under way), and what has been spent: expenses marked paid, per currency, not converted.
-- **Sunrise and sunset.** A small note at the foot of each day shows sunrise and sunset at its first pinned entry on
-  that date, worked out in the browser with NOAA's solar formulas (no network, no key). They are
-  shown in the place's local time, from the entry's country code (and longitude, in countries
-  with several zones). Without a country code the time zone is estimated from the longitude and
-  marked `~UTC±n`. Near the poles the note says when the sun stays up or down all day. Days with
-  no pinned entry or no date show no note.
-- **Install as an app.** Wanderlost is a Progressive Web App: browsers that support it offer
-  *Install* / *Add to Home Screen*, which opens it in its own window with the compass-pin icon.
-  A service worker keeps the app shell (the page, scripts, styles, icons and Leaflet) so the app
-  opens quickly and still opens offline. Trip data, photos and documents are never cached: they
-  always come from the server, so offline the trips cannot be read. When Wanderlost is updated,
-  the worker replaces its cache with the new files and the page asks for a reload. Browsers only
-  allow service workers over HTTPS or on `localhost`, so on a plain-HTTP LAN address the app
-  works as before, without install or offline start.
-- **Ideas.** Under the days, an Ideas list holds places with no day yet. Ideas are entries like
-  any other (with a ★ pin when located). Drag an idea onto a day, or an entry into Ideas, or
-  use the editor's *Day* field.
-- **Ratings and tags.** An entry can carry a 0–5 star rating and tags. Tags show as chips in
-  the list; clicking one filters the map and list to entries with that tag.
+- **Flights.** Flights have their own section in each trip — airline, flight number, airports,
+  departure and arrival times, confirmation number, seat and notes — and their own tab across
+  all trips. With a FlightAware (AeroAPI) key set, the app keeps them current on its own:
+  upcoming flights are re-checked as they approach, and past flights keep the times that were
+  recorded for them. See [Flight tracking](#flight-tracking-optional).
 - **Map.** Each entry with a location is a pin, filled with its day's colour (the same colour
   as the day's header) and numbered to match the list. Ideas have no day, so their pins are a
   muted grey (dashed, marked ★). Categories filter pins but never colour them.
+  - The Home page and the Flights tab put every trip and route on a 3D globe instead
+    (MapLibre, bundled, with the same basemaps); you can switch back to the flat map.
   - Clicking a pin opens its details, with a *Show in list* link.
   - *View on map* on an entry zooms to its pin.
   - Selecting a day (its header or its *Map* button) frames that day's pins and draws a dotted
@@ -136,19 +91,15 @@ data. Review it yourself first, and keep backups of anything it holds.
     or off. List entries that are filtered out are dimmed in step. Filters are not saved.
   - Locations are found with the place search in the entry editor (below), picked by clicking
     the small map, or typed as coordinates.
-- **Place search (online).** The entry editor's location search finds a place by name or
-  address and fills in the address, coordinates, place name, town and country code. *Look up
-  the address of this point* does the reverse for a clicked point. Before a pinned entry is
-  saved, the editor warns if the trip already has a pin with the same (or nearly the same) name
-  or within 100 m. See [Place search and descriptions](#place-search-and-descriptions).
-- **Descriptions (online).** *Fetch description from Wikipedia* fills the entry's description
-  with the lead of the place's Wikipedia article, linked to its source and shown under the
-  entry's title. Your own notes are never touched.
-  - The layers button on the map switches between *Streets*, *Dark* and *Satellite*. Without a
-    choice the map follows the theme: dark palettes use the dark layer, light palettes the
-    streets layer. A choice made with the button lasts until the browser tab is closed.
-- **Flights.** Flights have their own section: airline, flight number, airports, departure
-  and arrival times, confirmation number, seat and notes.
+- **Users and sharing.** Wanderlost can have accounts of its own: sign-in turns on when the
+  first account is created, with two-step codes for local sign-ins and optional OpenID Connect
+  sign-in through your own provider. Each trip has an owner and can be shared with other
+  accounts as editor or viewer, with live presence while you edit together. A trip can also be
+  shared through a view-only link that needs no account. See
+  [Accounts and sign-in](#accounts-and-sign-in),
+  [Sign in with OpenID Connect](#sign-in-with-openid-connect) and
+  [Share links](#share-links-view-only-no-account).
+- **Trips list.** Each trip shows a large cover, its dates and a short summary.
 - **Reservations & documents.** Each booking has a type, confirmation number, dates, address,
   cost and notes, and the trip has its own documents. Trips, entries, flights and
   reservations all take uploads (JPG, PNG, PDF, TXT), which preview in the app.
@@ -172,9 +123,63 @@ data. Review it yourself first, and keep backups of anything it holds.
   thumbnails in the day list (up to six; past that the sixth is a "+N" that opens the rest)
   with a gallery view. Large pictures are kept for the trips-list covers and the trip header. Any photo or document can be replaced, renamed or captioned,
   or removed.
+- **Automatic cover.** When a trip is created, the app looks up one landscape photo of the place
+  its name describes ("Trip to Japan 2027" searches for *Japan*; "Italy & Greece" for *Italy
+  Greece*, then *Italy*) on Wikimedia Commons (no key; openly licensed), downloads it into the
+  trip's own images folder 1920 px wide (a standard Wikimedia size), and makes it the cover. It is only a starting
+  default: it is set only while the trip has no cover, never over one you chose, and *Replace
+  cover* / *Remove cover* work on it as on any other. The photo's creator, licence and Commons
+  page are kept with it and shown under it when the cover is opened. Creating the trip never
+  waits for the search: nothing found, a network error or an unsuitable picture just leaves the
+  trip without a cover. Portrait, small and panorama-strip pictures are skipped. The trip's name
+  is sent to Wikimedia; `WANDERLOST_AUTO_COVER=off` turns this off.
 - **Photo fetch (optional, online).** An entry with a map location can pull up to 9 photos of
   its place, described below. *Fetch photos* in the entry editor fetches for one entry, and
   *Fetch photos* under the trip's *Trip Functions* fills every located entry that has no photos yet.
+- **Search.** The box in the top bar (or press `/`) searches every trip at once: entry titles,
+  place names, towns, addresses, notes, descriptions, tags, categories and confirmation numbers,
+  plus day titles and notes, flights, reservations and the trips' own name, summary and notes.
+  Matching ignores case and accents (`zurich` finds *Zürich*). Results are grouped by trip, each
+  with the matched field and a short excerpt; choosing one opens the trip and brings that entry,
+  day, flight or reservation into view, pulsing, as *Show in list* does.
+- **Ideas.** Under the days, an Ideas list holds places with no day yet. Ideas are entries like
+  any other (with a ★ pin when located). Drag an idea onto a day, or an entry into Ideas, or
+  use the editor's *Day* field.
+- **Ratings and tags.** An entry can carry a 0–5 star rating and tags. Tags show as chips in
+  the list; clicking one filters the map and list to entries with that tag.
+- **Place search (online).** The entry editor's location search finds a place by name or
+  address and fills in the address, coordinates, place name, town and country code. *Look up
+  the address of this point* does the reverse for a clicked point. Before a pinned entry is
+  saved, the editor warns if the trip already has a pin with the same (or nearly the same) name
+  or within 100 m. See [Place search and descriptions](#place-search-and-descriptions).
+- **Descriptions (online).** *Fetch description from Wikipedia* fills the entry's description
+  with the lead of the place's Wikipedia article, linked to its source and shown under the
+  entry's title. Your own notes are never touched.
+  - The layers button on the map switches between *Streets*, *Dark* and *Satellite*. Without a
+    choice the map follows the theme: dark palettes use the dark layer, light palettes the
+    streets layer. A choice made with the button lasts until the browser tab is closed.
+- **Export, import and backup.** *Export ZIP* under a trip's *Trip Functions* downloads the whole trip
+  (`trip.json`, photos and documents) as one ZIP. *Import trip…* on the trips list adds a trip
+  from such a ZIP; an existing trip is never replaced (a clash gets a new slug, `-2`, `-3`…).
+  *Settings → Data → Download full backup* downloads the whole data folder as one dated ZIP. See
+  [Export, import and backup](#export-import-and-backup).
+- **Add to calendar.** *Add to calendar (.ics)* under a trip's *Trip Functions* downloads the trip as an
+  iCalendar file for any calendar app. Entries with a time are timed events (to their end time,
+  if set); entries without one are all-day events on their day; flights run from departure to
+  arrival; reservations with dates are all-day events from their first to their last day. Times
+  are written as the place's wall-clock time with no time zone ("floating"), exactly as typed, so
+  09:00 shows as 09:00 in any calendar. Ideas and entries on undated days are left out.
+  Re-importing the file updates the same events rather than adding copies.
+- **Stats.** A strip atop the trips list counts the trips, the countries in their itineraries
+  (from entries' country codes, which place search fills in), the days on the road (every trip
+  from first to last day, past and planned), the countdown to the next departure (or the day of
+  a trip under way), and what has been spent: expenses marked paid, per currency, not converted.
+- **Sunrise and sunset.** A small note at the foot of each day shows sunrise and sunset at its first pinned entry on
+  that date, worked out in the browser with NOAA's solar formulas (no network, no key). They are
+  shown in the place's local time, from the entry's country code (and longitude, in countries
+  with several zones). Without a country code the time zone is estimated from the longitude and
+  marked `~UTC±n`. Near the poles the note says when the sun stays up or down all day. Days with
+  no pinned entry or no date show no note.
 - **Categories.** *Settings* in the top bar lists the categories with their label colours (used
   for category labels and filter chips; pins always take their day's colour): add,
   rename, recolour or delete them, and choose its *map pin*: regular, hotel, airport or train
@@ -193,33 +198,14 @@ data. Review it yourself first, and keep backups of anything it holds.
   in every browser, and the page is sent already in the saved theme, so it never flashes the
   wrong one.
 
-### Background jobs (the app runs itself)
-
-A scheduler thread inside the server starts two jobs on its own. There is no cron, inside or
-outside a container, so the plain `python3 -m wanderlost`, the systemd unit and Docker all
-behave the same.
-
-| Job | Default | Does |
-|---|---|---|
-| `fx-refresh` | daily at 06:00, on | Refreshes the ECB exchange rates (as *Update rates* does). |
-| `photo-sync` | daily at 03:00, on | Runs the trip-wide photo sync for every trip: entries with a location and no photos get some. Entries that have any photo, and entries without a location, are left alone. |
-
-- **Control.** *Settings → Background jobs* shows each job's schedule, its last run and result,
-  an on/off switch and *Run now*. The same is in the API (`GET /api/jobs`,
-  `PATCH /api/jobs/<name>`, `POST /api/jobs/<name>/run`), and the settings and results are kept
-  in `settings.json` under `scheduler` (see [Data directory format](#data-directory-format)).
-- **Times** are the server's local time. A job runs at its time of day, or every
-  `interval_minutes` if that is set instead. A fresh install starts counting at start-up, so
-  nothing runs the moment the server starts; a run missed while the server was off (say at
-  03:00) is made up once at the next start.
-- **Safety.** A job never runs twice at once (a second *Run now* gets HTTP 409). A failure is
-  recorded in the job's `last_result` (`ok`, `partial` or `failed`, with a message) and never
-  stops the server or the scheduler. If `settings.json` cannot be read, the jobs use their
-  defaults, the file is left untouched and results are kept in memory until it is fixed. The
-  nightly photo sync takes the photo-fetch lock one trip at a time, so a fetch you start by hand
-  waits for at most one trip.
-- **Off switch.** `WANDERLOST_SCHEDULER=off` stops jobs from starting on their own (the API and
-  *Run now* still work). To stop one job, switch it off in Settings.
+- **Install as an app.** Wanderlost is a Progressive Web App: browsers that support it offer
+  *Install* / *Add to Home Screen*, which opens it in its own window with the compass-pin icon.
+  A service worker keeps the app shell (the page, scripts, styles, icons and Leaflet) so the app
+  opens quickly and still opens offline. Trip data, photos and documents are never cached: they
+  always come from the server, so offline the trips cannot be read. When Wanderlost is updated,
+  the worker replaces its cache with the new files and the page asks for a reload. Browsers only
+  allow service workers over HTTPS or on `localhost`, so on a plain-HTTP LAN address the app
+  works as before, without install or offline start.
 
 ### Flight tracking (optional)
 
@@ -276,36 +262,6 @@ public reference table (`wanderlost/airports.py`); a flight touching
 an airport outside it is counted as unmeasured rather than as zero
 miles.
 
-### Photos from Immich (optional)
-
-If you run [Immich](https://immich.app/), an entry's photo panel gains **Add from Immich** once
-both `WANDERLOST_IMMICH_URL` and `WANDERLOST_IMMICH_API_KEY` are set (it is invisible otherwise).
-
-- **The picker** opens on the entry's day date, showing the photos taken that day (by the clock
-  where they were taken). *Albums* and *Search* (Immich's smart search) are the other modes.
-  Thumbnails come from Immich's thumbnail endpoint through the Wanderlost server, so browsing is
-  quick and the browser never talks to Immich or sees the key.
-- **Chosen photos are copied** into the trip's `images/` folder, like uploads: the trip never
-  links to Immich and keeps working if Immich is gone. Each is recorded with
-  `"source": "immich"`, `"source_id": "<asset id>"`, the photo's Immich description as its
-  caption, and `lat`/`lng` when the photo carries GPS. JPG and PNG originals are copied as they
-  are; other formats (HEIC, RAW) and originals over `MAX_UPLOAD_MB` are copied as Immich's JPEG
-  preview. Videos are skipped.
-- **Limits.** An entry holds at most 9 photos through fetches and Immich (the same cap as a
-  fetch); extra picks are reported, not added. A photo already copied to the entry is not
-  copied twice. Your uploads are never replaced or reordered, Immich photos are never removed by
-  a photo refetch, and new files never overwrite existing ones.
-- **The API key.** In Immich: *Account Settings → API Keys → New API Key*, with exactly these
-  permissions: `asset.read`, `asset.view`, `album.read`, `library.read`, `user.read`. Put it in
-  `WANDERLOST_IMMICH_API_KEY` (in the service's environment file or `.env`, not in a script).
-  The key is sent only to the configured URL, in the `x-api-key` header, and no route ever
-  returns it; `GET /api/immich/status` answers only `configured`, `reachable` and `authorized`.
-- **The one LAN exception.** Every other fetch Wanderlost makes is HTTPS to a fixed set of public
-  hosts. The Immich URL is the exception, because it is usually a LAN address on plain HTTP. It
-  is allowed for that configured address only: requests outside it are refused, redirects are
-  not followed, and proxy settings are bypassed. Requests answered 429 or 503 are retried with
-  the same backoff as photo fetches.
-
 ### Fetching place photos
 
 Fetching photos, descriptions and place searches (below) and exchange rates are the only times
@@ -353,6 +309,36 @@ like uploads, so afterwards they work offline and travel with the data.
   beside it in the editor and under it in the gallery. Wikimedia photos are under their
   authors' free licences, listed on that page; Google photos are subject to Google's terms.
 
+### Photos from Immich (optional)
+
+If you run [Immich](https://immich.app/), an entry's photo panel gains **Add from Immich** once
+both `WANDERLOST_IMMICH_URL` and `WANDERLOST_IMMICH_API_KEY` are set (it is invisible otherwise).
+
+- **The picker** opens on the entry's day date, showing the photos taken that day (by the clock
+  where they were taken). *Albums* and *Search* (Immich's smart search) are the other modes.
+  Thumbnails come from Immich's thumbnail endpoint through the Wanderlost server, so browsing is
+  quick and the browser never talks to Immich or sees the key.
+- **Chosen photos are copied** into the trip's `images/` folder, like uploads: the trip never
+  links to Immich and keeps working if Immich is gone. Each is recorded with
+  `"source": "immich"`, `"source_id": "<asset id>"`, the photo's Immich description as its
+  caption, and `lat`/`lng` when the photo carries GPS. JPG and PNG originals are copied as they
+  are; other formats (HEIC, RAW) and originals over `MAX_UPLOAD_MB` are copied as Immich's JPEG
+  preview. Videos are skipped.
+- **Limits.** An entry holds at most 9 photos through fetches and Immich (the same cap as a
+  fetch); extra picks are reported, not added. A photo already copied to the entry is not
+  copied twice. Your uploads are never replaced or reordered, Immich photos are never removed by
+  a photo refetch, and new files never overwrite existing ones.
+- **The API key.** In Immich: *Account Settings → API Keys → New API Key*, with exactly these
+  permissions: `asset.read`, `asset.view`, `album.read`, `library.read`, `user.read`. Put it in
+  `WANDERLOST_IMMICH_API_KEY` (in the service's environment file or `.env`, not in a script).
+  The key is sent only to the configured URL, in the `x-api-key` header, and no route ever
+  returns it; `GET /api/immich/status` answers only `configured`, `reachable` and `authorized`.
+- **The one LAN exception.** Every other fetch Wanderlost makes is HTTPS to a fixed set of public
+  hosts. The Immich URL is the exception, because it is usually a LAN address on plain HTTP. It
+  is allowed for that configured address only: requests outside it are refused, redirects are
+  not followed, and proxy settings are bypassed. Requests answered 429 or 503 are retried with
+  the same backoff as photo fetches.
+
 ### Place search and descriptions
 
 Searches go from the browser to the Wanderlost server, which asks the provider; the browser
@@ -388,6 +374,34 @@ never talks to a geocoding service and never sees a key.
   way photo fetch picks it. The article's lead, as plain text and cut at a sentence near 1,500
   characters, goes into `description` and the article's address into `description_source`.
   Disambiguation pages are skipped. A fetch that finds nothing or fails changes nothing.
+
+### Background jobs (the app runs itself)
+
+A scheduler thread inside the server starts two jobs on its own. There is no cron, inside or
+outside a container, so the plain `python3 -m wanderlost`, the systemd unit and Docker all
+behave the same.
+
+| Job | Default | Does |
+|---|---|---|
+| `fx-refresh` | daily at 06:00, on | Refreshes the ECB exchange rates (as *Update rates* does). |
+| `photo-sync` | daily at 03:00, on | Runs the trip-wide photo sync for every trip: entries with a location and no photos get some. Entries that have any photo, and entries without a location, are left alone. |
+
+- **Control.** *Settings → Background jobs* shows each job's schedule, its last run and result,
+  an on/off switch and *Run now*. The same is in the API (`GET /api/jobs`,
+  `PATCH /api/jobs/<name>`, `POST /api/jobs/<name>/run`), and the settings and results are kept
+  in `settings.json` under `scheduler` (see [Data directory format](#data-directory-format)).
+- **Times** are the server's local time. A job runs at its time of day, or every
+  `interval_minutes` if that is set instead. A fresh install starts counting at start-up, so
+  nothing runs the moment the server starts; a run missed while the server was off (say at
+  03:00) is made up once at the next start.
+- **Safety.** A job never runs twice at once (a second *Run now* gets HTTP 409). A failure is
+  recorded in the job's `last_result` (`ok`, `partial` or `failed`, with a message) and never
+  stops the server or the scheduler. If `settings.json` cannot be read, the jobs use their
+  defaults, the file is left untouched and results are kept in memory until it is fixed. The
+  nightly photo sync takes the photo-fetch lock one trip at a time, so a fetch you start by hand
+  waits for at most one trip.
+- **Off switch.** `WANDERLOST_SCHEDULER=off` stops jobs from starting on their own (the API and
+  *Run now* still work). To stop one job, switch it off in Settings.
 
 ## Run from source
 
