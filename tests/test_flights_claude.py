@@ -341,7 +341,7 @@ class SharedLookupRuleTests(unittest.TestCase):
 class ApiTests(unittest.TestCase):
     def setUp(self):
         self.data_dir = tempfile.mkdtemp()
-        env = {"DATA_DIR": self.data_dir, "PORT": "0", "HOST": "127.0.0.1", "WANDERLOST_SCHEDULER": "off",
+        env = {"DATA_DIR": self.data_dir, "PORT": "0", "HOST": "127.0.0.1", "WANDERLOST_SCHEDULER": "off", "WANDERLOST_AUTO_COVER": "off",
                "WANDERLOST_FLIGHTAWARE_KEY": "test-key-never-used"}
         self.httpd = make_server(Config(env))
         self.port = self.httpd.server_address[1]

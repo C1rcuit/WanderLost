@@ -24,6 +24,8 @@ Standard library only. Configuration comes from the environment:
                           OpenStreetMap Nominatim and Wikimedia (read once at start)
     WANDERLOST_IMMICH_URL, WANDERLOST_IMMICH_API_KEY  optional: add photos from
                           your own Immich server (see immich.py; off unless both are set)
+    WANDERLOST_AUTO_COVER  "off" stops a new trip from looking up a cover photo of
+                          its region on Wikimedia Commons (default on; see auto_cover)
     WANDERLOST_SCHEDULER  "off" stops the built-in background jobs from starting
                           on their own (GET /api/jobs and "Run now" still work)
     WANDERLOST_OIDC_SECRET, WANDERLOST_OIDC_ISSUER, WANDERLOST_OIDC_CLIENT_ID,
@@ -139,6 +141,7 @@ class Config:
         self.immich_key = (env.get("WANDERLOST_IMMICH_API_KEY") or "").strip()
         self.flightaware_key = (env.get("WANDERLOST_FLIGHTAWARE_KEY") or "").strip()
         self.scheduler_on = (env.get("WANDERLOST_SCHEDULER") or "on").strip().lower() not in ("off", "0", "false", "no")
+        self.auto_cover = (env.get("WANDERLOST_AUTO_COVER") or "on").strip().lower() not in ("off", "0", "false", "no")
         self.secure_cookies = (env.get("WANDERLOST_SECURE_COOKIES") or "").strip().lower() in ("on", "1", "true", "yes")
         self.oidc = oidc.Settings(env)
         self.locality = locality.Policy.from_env(env)
@@ -249,6 +252,7 @@ class App:
         # A trip with no meta.json belongs to the first admin.
         self.store.default_owner = self.users.first_admin_id
         self.fetch_lock = threading.Lock()  # one photo fetch or sync at a time
+        self.cover_lock = threading.Lock()  # new-trip cover searches run one at a time
         self.fx = fx.Rates(config.data_dir)  # exchange rates; fx.Rates.refresh() is schedulable
         self.immich = immich.Client(config.immich_url, config.immich_key)
         self.scheduler = scheduler.Scheduler(self.store, make_jobs(self))
@@ -1298,6 +1302,7 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST":
                 trip = store.create_trip(self.read_json(), owner_id=p.id if p.kind == "user" else None)
                 self.log(trip["slug"], "create-trip")
+                start_auto_cover(self.app, trip["slug"], trip["name"])
                 return self.send_json(201, trip)
             raise StoreError(405, "method not allowed")
         slug = parts[1]
@@ -2638,6 +2643,65 @@ def fetch_into_entry(app, slug, entry, only_if_empty):
         return entry_result(entry, "skipped", message="gained photos while fetching")
     store.remove_files(slug, removed)
     return entry_result(entry, "fetched", fetched=len(new), source=source)
+
+
+# ---------------------------------------------------------------------------
+# Auto cover: a landscape photo of the trip's region, looked up once when the
+# trip is created. Only a default: it is set only while the trip has no cover,
+# and the usual Replace cover / Remove cover work on it as on any other.
+# ---------------------------------------------------------------------------
+
+def start_auto_cover(app, slug, name):
+    """Look for a cover in a background thread; the trip is already created
+    and answered, whatever happens here. Returns the thread (None if off)."""
+    if not app.config.auto_cover or not photos.cover_places(name):
+        return None
+    t = threading.Thread(target=auto_cover, args=(app, slug, name), name="auto-cover-" + slug, daemon=True)
+    t.start()
+    return t
+
+
+def auto_cover(app, slug, name):
+    """Search, download, store and set the cover. Returns "set", "none",
+    "kept" (the trip gained a cover meanwhile), "gone" or "error". Never
+    raises: a failure leaves the trip exactly as it was created."""
+    store = app.store
+    try:
+        with app.cover_lock:  # one search at a time, gentle with Commons
+            found = photos.find_cover(name)
+    except photos.FetchError as e:
+        sys.stderr.write("auto cover for %s: %s\n" % (slug, e))
+        return "error"
+    except Exception as e:  # an answer shaped unlike the documented API
+        sys.stderr.write("auto cover for %s failed: %r\n" % (slug, e))
+        return "error"
+    if not found:
+        return "none"
+    saved = []
+
+    def apply(trip):
+        # Under the trip's write lock, with the trip loaded: it cannot be
+        # deleted while the file is written, and a deleted trip never gets
+        # here (load raises 404), so its folder is never recreated.
+        if trip.get("cover"):
+            return None  # never over a cover the user chose
+        saved.append(store.save_file(slug, "images", found["name"] + found["ext"], found["data"]))
+        trip["cover"] = {"id": new_id("photo"), "file": saved[0], "caption": "", "auto": True,
+                         "source": found["source"], "source_url": found["source_url"],
+                         "title": found["title"], "creator": found["creator"],
+                         "license": found["license"], "license_url": found["license_url"]}
+        return trip["cover"]
+    try:
+        _, cover = store.mutate(slug, apply)
+    except Exception as e:  # the trip was deleted or broke meanwhile
+        store.remove_files(slug, saved)
+        if not isinstance(e, StoreError):
+            sys.stderr.write("auto cover for %s failed: %r\n" % (slug, e))
+        return "gone"
+    if cover is None:
+        return "kept"
+    store.append_activity(slug, "_system", "auto-cover", cover["id"], "cover", None, found["source_url"])
+    return "set"
 
 
 def peer_closed(sock):

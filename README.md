@@ -30,6 +30,16 @@ data. Review it yourself first, and keep backups of anything it holds.
 ## Features
 
 - **Trips list.** Each trip shows a large cover, its dates and a short summary.
+- **Automatic cover.** When a trip is created, the app looks up one landscape photo of the place
+  its name describes ("Trip to Japan 2027" searches for *Japan*; "Italy & Greece" for *Italy
+  Greece*, then *Italy*) on Wikimedia Commons (no key; openly licensed), downloads it into the
+  trip's own images folder 1920 px wide (a standard Wikimedia size), and makes it the cover. It is only a starting
+  default: it is set only while the trip has no cover, never over one you chose, and *Replace
+  cover* / *Remove cover* work on it as on any other. The photo's creator, licence and Commons
+  page are kept with it and shown under it when the cover is opened. Creating the trip never
+  waits for the search: nothing found, a network error or an unsuitable picture just leaves the
+  trip without a cover. Portrait, small and panorama-strip pictures are skipped. The trip's name
+  is sent to Wikimedia; `WANDERLOST_AUTO_COVER=off` turns this off.
 - **Trip view.** The trip's cover runs across the top as a wide hero band, with the name, dates
   and summary over it (a gradient in the accent colour when there is no cover). The itinerary is on the left and a large map is on the right. Drag the divider
   to resize the map. Double-click the divider, or use *Minimise map*, to fold the map away.
@@ -420,6 +430,7 @@ they are. Without `--sample` the trips list starts empty. The trips list also ha
 | `WANDERLOST_API_TOKEN` | *(empty: off)*                                 | Optional bearer token for scripts while sign-in is on (admin-equivalent), described below. |
 | `WANDERLOST_IMMICH_URL` | *(empty: off)*                                | Optional: your Immich API base, e.g. `http://immich.example.local:2283/api` (a bare `http://host:port` gets `/api` added). See [Photos from Immich](#photos-from-immich-optional). |
 | `WANDERLOST_IMMICH_API_KEY` | *(empty: off)*                            | Optional: the Immich API key. Both Immich variables must be set for the feature to appear. |
+| `WANDERLOST_AUTO_COVER` | `on`                                          | `off` stops new trips from looking up an [automatic cover](#features) on Wikimedia Commons (this sends the trip's name to Wikimedia). |
 | `WANDERLOST_SCHEDULER` | `on`                                           | `off` keeps the [background jobs](#background-jobs-the-app-runs-itself) from starting on their own. |
 | `WANDERLOST_OIDC_SECRET` | *(empty: off)*                               | The OpenID Connect client secret. Set, it turns on *Sign in with Authelia* and limits password sign-in to the local network; unset, the app behaves as without OIDC. See [Sign in with OpenID Connect](#sign-in-with-openid-connect). |
 | `WANDERLOST_OIDC_ISSUER` | *(required with the secret)*                 | The provider, e.g. `https://auth.example.com`; its discovery document is `<issuer>/.well-known/openid-configuration`. There is no default: with the secret set and no issuer, OIDC stays off and the server logs a warning at start. |
@@ -1070,7 +1081,7 @@ send.
 | `POST /api/trips/<slug>/presence` · `GET` | `{"focus": "day:<id>" \| "section:<key>"}` · none | Viewers too: renew your 45 s presence lease and get `{"viewers": [{"user_id", "display_name", "focus", "idle_s"}]}` · the same list |
 | `GET /api/trips/<slug>/events` | | Viewers too: a `text/event-stream` of `presence` (`{"viewers"}`) and `changed` (`{"record_id", "kind", "field", "user_id", "display_name", "ts"}`) events, with a `: keepalive` comment every 20 s |
 | `GET /api/trips` | | List the trips you may open (summaries, each with `access`: `admin`, `owner`, `editor` or `viewer`) |
-| `POST /api/trips` | trip fields | Create a trip |
+| `POST /api/trips` | trip fields | Create a trip. Unless `WANDERLOST_AUTO_COVER=off`, a cover search for the trip's name then runs in the background; a cover it finds arrives later (`cover.auto: true`, with `source`, `source_url`, `title`, `creator`, `license`, `license_url`) and is logged as `auto-cover` |
 | `GET / PATCH / DELETE /api/trips/<slug>` | trip fields | Read, edit (`{"cover": null}` removes the cover) or delete (move to `.trash`) |
 | `POST /api/trips/<slug>/days` | day fields, optional `index` | Add a day |
 | `POST /api/trips/<slug>/days/<day-id>/entries` | entry fields, optional `index` | Add an entry |
@@ -1138,7 +1149,7 @@ call): status, by-date, album and smart search, copying with GPS, the photo cap,
 overwritten, and the network rules for the configured URL. `tests/test_scheduler.py` covers the
 scheduler: due-time rules on fixed clocks, no self-overlap, failures recorded, malformed
 settings, and the `/api/jobs` routes. The test servers run with `WANDERLOST_SCHEDULER=off`, so no
-job starts on its own during a test. `tests/test_service.py` checks that `wanderlost.service`
+job starts on its own during a test, and with `WANDERLOST_AUTO_COVER=off`, so creating a trip reaches no network; `tests/test_auto_cover.py` turns it on against a fake Commons. `tests/test_service.py` checks that `wanderlost.service`
 parses, and, with `gjs` installed, that every JavaScript module links and that the map's
 pins-in-view rule (`static/js/viewport.js`) gives the expected rows and that the list's
 collapsed/expanded choice reads back as stored (open unless collapsed). `tests/test_map_pins.py`

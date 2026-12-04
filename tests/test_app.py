@@ -24,8 +24,10 @@ PDF = b"%PDF-1.4\n%fictional test file\n"
 class Server:
     def __init__(self, data_dir, **env):
         # The scheduler thread stays off in tests (no job may reach the
-        # network on its own); scheduler tests drive it directly.
-        e = {"DATA_DIR": data_dir, "PORT": "0", "HOST": "127.0.0.1", "WANDERLOST_SCHEDULER": "off"}
+        # network on its own); scheduler tests drive it directly. So does the
+        # new-trip cover search; test_auto_cover.py turns it on with a fake source.
+        e = {"DATA_DIR": data_dir, "PORT": "0", "HOST": "127.0.0.1", "WANDERLOST_SCHEDULER": "off",
+             "WANDERLOST_AUTO_COVER": "off"}
         e.update(env)
         self.httpd = make_server(Config(e))
         self.port = self.httpd.server_address[1]

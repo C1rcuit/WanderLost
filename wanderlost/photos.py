@@ -1,7 +1,8 @@
 """Photo fetching for entries: find pictures of a place online and download them.
 
 This is the app's only outgoing network use, and it runs only when the user
-asks for it (a per-entry fetch or a trip-wide sync). Everything that touches
+asks for it (a per-entry fetch or a trip-wide sync) or creates a trip (one
+cover search, see find_cover(); off with WANDERLOST_AUTO_COVER=off). Everything that touches
 the network goes through http_get(), the one boundary tests replace with
 fixture responses. Every request is made through request(), which retries
 HTTP 429 / 503 answers with backoff (see RETRIES); the sleep and jitter it
@@ -87,6 +88,9 @@ GOOGLE_MEDIA = "https://places.googleapis.com/v1/%s/media?maxWidthPx=%d&maxHeigh
 # server at the LAN.
 ALLOWED_HOSTS = {
     "wikimedia": ("upload.wikimedia.org",),
+    # Trip covers: Commons now answers thumbnail requests with
+    # thumb.wikimedia.org URLs, in standard widths (see COVER_WIDTH).
+    "wikimedia-cover": ("upload.wikimedia.org", "thumb.wikimedia.org"),
     "google": ("places.googleapis.com",),
 }
 
@@ -440,6 +444,119 @@ def fetch_description(name, lat=None, lng=None, wikipedia=""):
         if not url.startswith(base):
             url = base + "wiki/" + urllib.parse.quote((p.get("title") or title).replace(" ", "_"))
         return {"text": text, "url": url, "title": p.get("title") or title}
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Trip cover (a landscape picture of the trip's region, at creation)
+# ---------------------------------------------------------------------------
+
+COVER_WIDTH = 1920           # requested thumbnail width, px: a standard Wikimedia size (the hero band is a background)
+COVER_MIN_WIDTH = 1200       # originals narrower than this are passed over
+COVER_MIN_RATIO = 1.25       # landscape: at least 5:4 ...
+COVER_MAX_RATIO = 2.4        # ... and not a thin panorama strip
+COVER_TRIES = 3              # downloads attempted per search
+COVER_QUERY_MAX = 80
+
+# Words in a trip name that say nothing about where it goes. Connector words
+# ("of", "the") are only dropped at the ends, so "Isle of Skye" and "New
+# York" survive while "Trip to Japan" becomes "Japan".
+_COVER_NOISE = re.compile(
+    r"(?i)\bnew\s+year'?s?(\s+eve)?\b|\b(trip|trips|travel|travels|vacation|vacay|holiday|holidays|"
+    r"honeymoon|getaway|adventure|adventures|tour|journey|visit|weekend|week|weeks|break|road|roadtrip|"
+    r"cruise|summer|winter|spring|fall|autumn|christmas|xmas|easter|family|untitled|plan|plans|"
+    r"planning|again|first|second|last|anniversary|birthday)\b")
+_CONNECTORS = r"(?:our|my|the|a|an|to|in|of|and|with|for|around|through|across|at|on)"
+_COVER_EDGE = re.compile(r"(?i)^(?:%s(?:\s+|$))+|(?:\s+%s)+$" % (_CONNECTORS, _CONNECTORS))
+
+
+def cover_places(name):
+    """The place text to search for, from a trip name, most specific first:
+    the whole cleaned name, then its first part when it lists several
+    ("Italy & Greece 2027" -> ["Italy Greece", "Italy"]). [] when nothing
+    place-like is left ("Untitled trip", "Summer 2027")."""
+    name = (name or "").replace("’", "'")
+    parts = re.split(r"\s*(?:[&+,/|;:–—]|\s-\s|\band\b|\bthen\b|\bvia\b)\s*", name, flags=re.I)
+    cleaned = []
+    for part in parts:
+        words = _COVER_NOISE.sub(" ", re.sub(r"[^\w\s'-]|_|\d", " ", part))
+        words = " ".join(re.sub(r"(?<!\w)['-]|['-](?!\w)", " ", words).split())
+        words = _COVER_EDGE.sub("", words)[:COVER_QUERY_MAX].strip()
+        if words:
+            cleaned.append(words)
+    whole = " ".join(" ".join(cleaned).split()[:8])
+    out = []
+    for q in [whole] + cleaned[:1]:
+        if q and q.lower() not in {o.lower() for o in out}:
+            out.append(q)
+    return out
+
+
+def _cover_search(text):
+    """(title, imageinfo) for Commons files matching a search, in rank
+    order, with sizes, a COVER_WIDTH thumbnail and licence metadata."""
+    data = get_json(_api_url(COMMONS_API, {
+        "action": "query", "generator": "search", "gsrnamespace": "6", "gsrlimit": "20",
+        "gsrsearch": text, "prop": "imageinfo", "iiprop": "url|size|mime|extmetadata",
+        "iiurlwidth": str(COVER_WIDTH),
+        "iiextmetadatafilter": "ObjectName|Artist|LicenseShortName|LicenseUrl"}))
+    pages = (data.get("query") or {}).get("pages") or []
+    pages = sorted((p for p in pages if isinstance(p, dict)), key=lambda p: p.get("index", 0))
+    return [(p.get("title") or "", (p.get("imageinfo") or [None])[0]) for p in pages]
+
+
+def cover_usable(title, info):
+    """A landscape JPG/PNG photo, wide enough, with a licence to credit."""
+    if not isinstance(info, dict) or info.get("mime") not in ("image/jpeg", "image/png"):
+        return False
+    if NOT_A_PHOTO.search(title[5:] if title.startswith("File:") else title):
+        return False
+    w, h = info.get("width"), info.get("height")
+    if not isinstance(w, (int, float)) or not isinstance(h, (int, float)) or h <= 0:
+        return False
+    meta = info.get("extmetadata") or {}
+    return (w >= COVER_MIN_WIDTH and COVER_MIN_RATIO <= w / h <= COVER_MAX_RATIO
+            and bool(_plain((meta.get("LicenseShortName") or {}).get("value"))))
+
+
+COVER_SEARCHES = ("%s landscape filetype:bitmap incategory:Quality_images",
+                  "%s landscape filetype:bitmap", "%s filetype:bitmap")
+
+
+def find_cover(name):
+    """One landscape photo of the region a trip name describes, or None.
+
+    Wikimedia Commons only (no key, openly licensed), whatever source the
+    entries use. Searches run from most to least curated (Commons "Quality
+    images" landscapes, any landscapes, any picture of the place); the first
+    usable file that downloads wins. Portrait, small, panorama-strip and
+    unlicensed files are skipped. Raises FetchError when the source fails."""
+    for place in cover_places(name):
+        for search in COVER_SEARCHES:
+            tries = 0
+            for title, info in _cover_search(search % place):
+                if tries >= COVER_TRIES:
+                    break
+                if not cover_usable(title, info):
+                    continue
+                tries += 1
+                try:
+                    data, ext = download_image(info.get("thumburl") or info.get("url") or "", "wikimedia-cover")
+                except RateLimited:
+                    raise
+                except FetchError:
+                    continue
+                meta = info.get("extmetadata") or {}
+                license_url = _plain((meta.get("LicenseUrl") or {}).get("value"))
+                if license_url.startswith("//"):
+                    license_url = "https:" + license_url
+                return {"data": data, "ext": ext, "name": _file_label(title) or "cover",
+                        "title": (_plain((meta.get("ObjectName") or {}).get("value")) or _file_label(title))[:300],
+                        "creator": _plain((meta.get("Artist") or {}).get("value"))[:200],
+                        "license": _plain((meta.get("LicenseShortName") or {}).get("value"))[:100],
+                        "license_url": license_url if license_url.startswith("https://") else "",
+                        "source": "wikimedia", "source_url": info.get("descriptionurl") or "",
+                        "query": place}
     return None
 
 

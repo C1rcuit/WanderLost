@@ -45,7 +45,7 @@ export function gallery(photos, start) {
     img.alt = p.caption || 'Photo';
     cap.textContent = p.caption || '';
     const src = sourceLink(p);
-    fill(credit, src ? ['From ', src] : null);
+    fill(credit, src ? [p.creator || p.license ? creditParts(p) : 'From ', src] : null);
     count.textContent = photos.length > 1 ? (i + 1) + ' / ' + photos.length : '';
   };
   const step = (d) => { i = (i + d + photos.length) % photos.length; show(); };
@@ -126,6 +126,14 @@ function sourceLink(p) {
   if (!/^https:\/\//i.test(p.source_url || '')) return el('span', { class: 'muted small' }, name);
   return el('a', { class: 'small source-link', href: p.source_url, target: '_blank', rel: 'noopener noreferrer',
     title: 'This photo\'s page on ' + name }, name);
+}
+
+/** "Photo: <creator> · <licence> · " before the source link, for photos that
+ *  carry their attribution (a trip's automatic cover). Text only. */
+function creditParts(p) {
+  const licence = !p.license ? null : /^https:\/\//i.test(p.license_url || '')
+    ? el('a', { href: p.license_url, target: '_blank', rel: 'noopener noreferrer' }, p.license) : p.license;
+  return [p.creator ? ['Photo: ', p.creator, ' · '] : null, licence ? [licence, ' · '] : null];
 }
 
 const sourceName = () => SOURCE_NAMES[(state.config && state.config.photo_source) || 'wikimedia'];
