@@ -1,0 +1,8 @@
+data/
+wanderlost-data/
+tests/
+.git/
+.env
+**/__pycache__/
+*.pyc
+.venv/

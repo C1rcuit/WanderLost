@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wanderlost</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/static/favicon-32.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+<link rel="manifest" href="/static/manifest.json">
+<meta name="theme-color" content="#2563b8">
+<link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css">
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/js/boot.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <a href="#/" class="brand"><img class="brand-mark" src="/static/logo.svg" width="28" height="28" alt=""><span class="brand-name">Wanderlost</span></a>
+  <span class="crumb" id="crumb"></span>
+  <span class="spacer"></span>
+  <form id="search" class="topsearch" role="search" hidden>
+    <input type="search" id="search-q" name="q" placeholder="Search trips" aria-label="Search all trips (press / to focus)"
+      autocomplete="off" spellcheck="false" maxlength="200" aria-controls="search-results" aria-expanded="false">
+  </form>
+  <form id="logout" method="post" action="/logout" hidden><input type="hidden" name="csrf" id="logout-csrf" value=""><button class="btn small topbar-btn" type="submit">Sign out</button></form>
+</header>
+<nav class="app-tabs" aria-label="Modes">
+  <a href="#/" data-mode="home">Home</a>
+  <a href="#/trips" data-mode="trips">Trips</a>
+  <a href="#/flights" data-mode="flights">Flights</a>
+</nav>
+<main id="app"><p class="muted pad">Loading…</p></main>
+<div id="toast" role="status" aria-live="polite"></div>
+<noscript><p class="pad">Wanderlost needs JavaScript.</p></noscript>
+<script src="/static/vendor/leaflet/leaflet.js"></script>
+<script type="module" src="/static/js/main.js"></script>
+<script type="module" src="/static/js/pwa.js"></script>
+</body>
+</html>

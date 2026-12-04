@@ -1,0 +1,2746 @@
+"""Wanderlost HTTP server: JSON API, uploads, stored files and the web UI.
+
+Standard library only. Configuration comes from the environment:
+
+    DATA_DIR              data directory (default: ./data)
+    PORT                  listen port (default: 8420)
+    HOST                  listen address (default: 0.0.0.0)
+    WANDERLOST_PASSWORD   optional shared password: the break-glass admin sign-in
+                          (see README "Accounts"; can be switched off in Settings)
+    WANDERLOST_API_TOKEN  optional: with sign-in on, API calls and file reads may send
+                          "Authorization: Bearer <token>" instead (admin-equivalent)
+    WANDERLOST_SECURE_COOKIES  "on" marks cookies Secure even when the request
+                          does not say it came over HTTPS (X-Forwarded-Proto)
+    MAX_UPLOAD_MB         largest accepted upload (default: 25)
+    MAX_IMPORT_MB         largest trip ZIP accepted by import, packed or unpacked (default: 512)
+    TILE_URL              Leaflet tile URL template (default: OpenStreetMap)
+    TILE_ATTRIBUTION      attribution text shown on the map
+    DARK_TILE_URL, DARK_TILE_ATTRIBUTION            the dark basemap ("off" hides it)
+    SATELLITE_TILE_URL, SATELLITE_TILE_ATTRIBUTION  the satellite basemap ("off" hides it)
+    TOPO_TILE_URL, TOPO_TILE_ATTRIBUTION            the topographic basemap ("off" hides it)
+    LIGHT_TILE_URL, LIGHT_TILE_ATTRIBUTION          the light/minimal basemap ("off" hides it)
+    WANDERLOST_GOOGLE_MAPS_KEY  optional: place search and photo fetch use Google
+                          (Places API (New), Geocoding API) instead of
+                          OpenStreetMap Nominatim and Wikimedia (read once at start)
+    WANDERLOST_IMMICH_URL, WANDERLOST_IMMICH_API_KEY  optional: add photos from
+                          your own Immich server (see immich.py; off unless both are set)
+    WANDERLOST_SCHEDULER  "off" stops the built-in background jobs from starting
+                          on their own (GET /api/jobs and "Run now" still work)
+    WANDERLOST_OIDC_SECRET, WANDERLOST_OIDC_ISSUER, WANDERLOST_OIDC_CLIENT_ID,
+    WANDERLOST_OIDC_REDIRECT_URI  sign-in with OpenID Connect (see oidc.py); off
+                          unless the secret is set. While it is on, password
+                          sign-in is for local requests only (see locality.py)
+    WANDERLOST_LOCAL_NETWORKS, WANDERLOST_NONLOCAL_NETWORKS  override which peer
+                          addresses count as local (see locality.py)
+    WANDERLOST_CONTACT    optional URL or email for whoever runs this instance,
+                          added to the User-Agent sent to Wikimedia, Nominatim
+                          and the ECB (their usage policies ask for one)
+"""
+
+import hashlib
+import hmac
+import html
+import json
+import mimetypes
+import os
+import re
+import secrets
+import select
+import socket
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+from http import HTTPStatus
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from . import __version__, archive, auth, flightlog, flights, fx, ics, immich, live, photos, places, scheduler, search, settings
+from . import locality, oidc, sharelink, totp
+from .store import (IDEAS, KIND_WORDS, MAX_SHIFT_DAYS, ConflictError, Store, StoreError, TRIP_LISTS, apply_fields, blank, find, files_in,
+                    VERSIONED, new_id, now_iso, shift_trip_dates)
+
+# ES modules are refused unless served with a JavaScript MIME type, so do not
+# leave that to the host's mime.types.
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/javascript", ".mjs")  # the vendored MapLibre bundle (ES modules only)
+
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+
+# Static files whose type the extension does not say (the web app manifest
+# is a .json file with its own MIME type).
+STATIC_TYPES = {"manifest.json": "application/manifest+json"}
+# The service worker is served from the site root (/sw.js), so its scope is
+# the whole app. These static files are not worth precaching for offline use.
+# The shared-trip page's own files (static/share/) are not part of the app.
+# MapLibre (static/vendor/maplibre/, about 1.7 MB) is loaded on demand by the
+# Home and Flights globes only, so it is never precached; the worker answers
+# it network-first like any static file once a globe has asked for it.
+SW_SKIP = re.compile(r"(^|/)(LICENSE|sw\.js)$|^share/|^vendor/maplibre/")
+
+DEFAULT_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+DEFAULT_TILE_ATTRIBUTION = "&copy; OpenStreetMap contributors"
+# Keyless raster basemaps offered by the map's layer switcher. Dark themes
+# start on "dark"; light themes on "streets" (TILE_URL). Both defaults are
+# Esri services on one host (one CSP origin). CARTO's dark raster is not
+# used: as of December 2026 it answers every tile with an "API key required" image.
+DEFAULT_DARK_TILE_URL = ("https://server.arcgisonline.com/ArcGIS/rest/services/"
+                         "Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}")
+DEFAULT_DARK_TILE_ATTRIBUTION = ("Tiles &copy; Esri &mdash; Esri, HERE, Garmin, &copy; OpenStreetMap contributors, "
+                                 "and the GIS User Community")
+DEFAULT_SATELLITE_TILE_URL = ("https://server.arcgisonline.com/ArcGIS/rest/services/"
+                              "World_Imagery/MapServer/tile/{z}/{y}/{x}")
+DEFAULT_SATELLITE_TILE_ATTRIBUTION = ("Tiles &copy; Esri &mdash; Source: Esri, Vantor, Earthstar Geographics, "
+                                      "and the GIS User Community")
+DEFAULT_TOPO_TILE_URL = "https://tile.opentopomap.org/{z}/{x}/{y}.png"
+DEFAULT_TOPO_TILE_ATTRIBUTION = ("Map data: &copy; OpenStreetMap contributors, SRTM &mdash; "
+                                 "Map style: &copy; OpenTopoMap (CC-BY-SA)")
+# The light/minimal map: Esri's light grey canvas, on the same host as the
+# dark one (CARTO's positron has the same API-key wall as its dark raster).
+DEFAULT_LIGHT_TILE_URL = ("https://server.arcgisonline.com/ArcGIS/rest/services/"
+                          "Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}")
+DEFAULT_LIGHT_TILE_ATTRIBUTION = DEFAULT_DARK_TILE_ATTRIBUTION
+
+UPLOAD_TYPES = {
+    ".jpg": ("image/jpeg", b"\xff\xd8\xff"),
+    ".jpeg": ("image/jpeg", b"\xff\xd8\xff"),
+    ".png": ("image/png", b"\x89PNG\r\n\x1a\n"),
+    ".pdf": ("application/pdf", b"%PDF-"),
+    ".txt": ("text/plain; charset=utf-8", None),
+}
+IMAGE_EXTS = (".jpg", ".jpeg", ".png")
+MAX_JSON = 1 << 20
+
+# Where each kind of object may carry attachments / photos.
+ATTACH_TARGETS = ("entry", "reservation", "flight")
+NEW_ITEM = {"flights": "flight", "reservations": "reservation",
+            "checklist": "todo", "expenses": "expense", "ideas": "entry"}
+
+# Photo "source" values that mark a photo as fetched (replaceable by a refetch).
+FETCHED_SOURCES = ("wikimedia", "google")
+SYNC_PAUSE = 2.0  # seconds between entries in a trip-wide photo sync (Wikimedia throttles bursts)
+
+
+class Config:
+    def __init__(self, env=None):
+        env = os.environ if env is None else env
+        self.data_dir = env.get("DATA_DIR") or os.path.join(os.getcwd(), "data")
+        self.port = int(env.get("PORT") or 8420)
+        self.host = env.get("HOST") or "0.0.0.0"
+        self.password = env.get("WANDERLOST_PASSWORD") or ""
+        self.max_upload = int(float(env.get("MAX_UPLOAD_MB") or 25) * 1024 * 1024)
+        self.max_import = int(float(env.get("MAX_IMPORT_MB") or 512) * 1024 * 1024)
+        self.tile_url = env.get("TILE_URL") or DEFAULT_TILE_URL
+        self.tile_attribution = env.get("TILE_ATTRIBUTION") or DEFAULT_TILE_ATTRIBUTION
+        self.google_key = (env.get("WANDERLOST_GOOGLE_MAPS_KEY") or "").strip()
+        self.api_token = (env.get("WANDERLOST_API_TOKEN") or "").strip()
+        self.immich_url = (env.get("WANDERLOST_IMMICH_URL") or "").strip()
+        self.immich_key = (env.get("WANDERLOST_IMMICH_API_KEY") or "").strip()
+        self.flightaware_key = (env.get("WANDERLOST_FLIGHTAWARE_KEY") or "").strip()
+        self.scheduler_on = (env.get("WANDERLOST_SCHEDULER") or "on").strip().lower() not in ("off", "0", "false", "no")
+        self.secure_cookies = (env.get("WANDERLOST_SECURE_COOKIES") or "").strip().lower() in ("on", "1", "true", "yes")
+        self.oidc = oidc.Settings(env)
+        self.locality = locality.Policy.from_env(env)
+        self.basemaps = {"streets": {"url": self.tile_url, "attribution": self.tile_attribution, "max_native_zoom": 19}}
+        for name, var, url, attribution, native in (
+                ("dark", "DARK_TILE", DEFAULT_DARK_TILE_URL, DEFAULT_DARK_TILE_ATTRIBUTION, 16),
+                ("satellite", "SATELLITE_TILE", DEFAULT_SATELLITE_TILE_URL, DEFAULT_SATELLITE_TILE_ATTRIBUTION, 18),
+                ("topo", "TOPO_TILE", DEFAULT_TOPO_TILE_URL, DEFAULT_TOPO_TILE_ATTRIBUTION, 17),
+                ("light", "LIGHT_TILE", DEFAULT_LIGHT_TILE_URL, DEFAULT_LIGHT_TILE_ATTRIBUTION, 16)):
+            u = (env.get(var + "_URL") or url).strip()
+            if u.lower() != "off":
+                # The native-zoom cap belongs to the default source; a custom
+                # URL is assumed to go as deep as the streets layer.
+                self.basemaps[name] = {"url": u, "attribution": env.get(var + "_ATTRIBUTION") or attribution,
+                                       "max_native_zoom": native if u == url else 19}
+
+
+def tile_origin(url):
+    p = urllib.parse.urlsplit(url.replace("{s}", "a"))
+    if not p.scheme or not p.netloc:
+        return ""
+    host = p.netloc
+    if "{s}" in url:
+        host = "*." + host.split(".", 1)[1] if "." in host else host
+    return "%s://%s" % (p.scheme, host)
+
+
+# The sign-in, first-admin and setup-link pages share one frame. Values are
+# escaped by form_page(); the only script is a static file (CSP).
+PAGE_HEAD = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wanderlost — %(title)s</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/static/favicon-32.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/js/boot.js"></script>%(script)s</head>
+"""
+
+FORM_PAGE = PAGE_HEAD + """<body class="login-page"><form class="login-card" method="post" action="%(action)s">
+<h1>Wanderlost</h1>%(message)s%(top)s
+<input type="hidden" name="form_token" value="%(form_token)s">
+%(fields)s
+<button type="submit" class="btn%(button_class)s">%(button)s</button>%(foot)s</form></body></html>"""
+
+# The sign-in page for a request that may not use a password (OIDC only).
+LINK_PAGE = PAGE_HEAD + """<body class="login-page"><div class="login-card">
+<h1>Wanderlost</h1>%(message)s%(top)s%(foot)s</div></body></html>"""
+
+OIDC_BUTTON = """<a class="btn primary oidc-signin" href="/oidc/start">Sign in with Authelia</a>"""
+PASSWORD_DIVIDER = """<p class="small muted login-divider">Or, on the home network, sign in with a password:</p>"""
+LOCAL_ONLY_NOTE = """<p class="small muted">Password sign-in is available only on the home network.</p>"""
+
+CODE_FIELD = """<label>Code <input type="text" name="code" autofocus required inputmode="numeric" pattern="[0-9 ]{6,7}"
+ maxlength="7" autocomplete="one-time-code" autocapitalize="none" spellcheck="false"></label>"""
+
+VERIFY_FIELDS = """<p class="small">Enter the 6-digit code from your authenticator app for <strong>%(username)s</strong>.</p>
+""" + CODE_FIELD
+
+ENROLL_FIELDS = """<p class="small">Two-step sign-in is required for <strong>%(username)s</strong>. Add this account to an
+authenticator app (Aegis, Google Authenticator, 1Password, ...), then enter the code it shows.</p>
+<p class="small"><a href="%(uri)s">Open in an authenticator app</a> (on this device), or enter this key by hand:</p>
+<code class="code-box totp-secret" data-secret="%(secret)s">%(grouped)s</code>
+<p class="small muted">Time-based, 6 digits, every 30 seconds. The key is shown only during this sign-in.</p>
+""" + CODE_FIELD
+
+LOGIN_FIELDS = """<label>Username <input type="text" name="username" autofocus %(required)s autocomplete="username"
+ autocapitalize="none" spellcheck="false" maxlength="64"></label>
+<label>Password <input type="password" name="password" required autocomplete="current-password" maxlength="1024"></label>%(hint)s"""
+
+NEW_PASSWORD_FIELDS = """<label>Password <input type="password" name="password" required minlength="%(min)d" maxlength="1024"
+ autocomplete="new-password"></label>
+<label>Password again <input type="password" name="confirm" required minlength="%(min)d" maxlength="1024"
+ autocomplete="new-password"></label>"""
+
+SETUP_FIELDS = """<p class="small">Create the first admin account. This page works once: after it, accounts are
+made by an admin in Settings.</p>
+<label>Username <input type="text" name="username" autofocus required autocomplete="username" autocapitalize="none"
+ spellcheck="false" maxlength="32" value="%(username)s"></label>
+<label>Display name <input type="text" name="display_name" maxlength="80" value="%(display_name)s"></label>
+""" + NEW_PASSWORD_FIELDS
+
+REDEEM_FIELDS = """<p class="small">Set your password with the setup code an admin gave you.</p>
+<label>Setup code <input type="text" name="token" id="setup-token" required autocomplete="off" autocapitalize="none"
+ spellcheck="false" maxlength="200"></label>
+""" + NEW_PASSWORD_FIELDS
+
+# OIDC callback query values kept out of the log.
+OIDC_QUERY_SECRETS = re.compile(r"([?&](?:code|state|session_state)=)[^&\s\"]+")
+
+GENERIC_LOGIN_ERROR = "That username and password do not match an account that can sign in."
+GENERIC_OIDC_ERROR = "Sign-in with Authelia did not work. Please try again."
+LOCAL_ONLY_ERROR = "Password sign-in is available only on the home network. Use Sign in with Authelia."
+
+
+class App:
+    """Holds the configuration, the store and the session table."""
+
+    def __init__(self, config):
+        self.config = config
+        self.store = Store(config.data_dir)
+        self.users = auth.UserStore(self.store.root)
+        self.sessions = auth.Sessions()
+        self.pending_2fa = auth.PendingSignIns()
+        self.throttle = auth.Throttle()
+        self.oidc = oidc.Client(config.oidc)
+        # A trip with no meta.json belongs to the first admin.
+        self.store.default_owner = self.users.first_admin_id
+        self.fetch_lock = threading.Lock()  # one photo fetch or sync at a time
+        self.fx = fx.Rates(config.data_dir)  # exchange rates; fx.Rates.refresh() is schedulable
+        self.immich = immich.Client(config.immich_url, config.immich_key)
+        self.scheduler = scheduler.Scheduler(self.store, make_jobs(self))
+        # Presence leases and SSE subscriptions (in memory, see live.py);
+        # every activity line written becomes a `changed` event.
+        self.live = live.Hub()
+        self.store.activity_listeners.append(self.on_activity)
+        # The API token is compared as a SHA-256 digest, so the comparison
+        # is constant-time and does not even leak the token's length.
+        self.api_token_digest = hashlib.sha256(config.api_token.encode()).digest() if config.api_token else None
+        self.password_digest = hashlib.sha256(config.password.encode()).digest() if config.password else None
+        img_src = "'self' data: blob:"
+        for layer in config.basemaps.values():
+            origin = tile_origin(layer["url"])
+            if origin and origin not in img_src.split():
+                img_src += " " + origin
+        self.share_csp = sharelink.csp(tile_origin(config.basemaps["streets"]["url"]))
+        self.csp = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                    "img-src %s; connect-src 'self'; frame-src 'self'; object-src 'none'; "
+                    "base-uri 'none'; form-action 'self'; frame-ancestors 'self'" % img_src)
+
+    @property
+    def gate_on(self):
+        """Is sign-in required? Yes once any account exists or the shared
+        password is set. With neither, the app is open, as before accounts
+        (home LAN use), and offers the first-admin setup."""
+        return bool(self.config.password) or not self.users.is_empty()
+
+    def break_glass_active(self):
+        """Can the shared WANDERLOST_PASSWORD sign in? Only when it is set
+        and Settings has not switched it off. A settings.json that cannot be
+        read leaves it on: that is the owner's way back in."""
+        if not self.config.password:
+            return False
+        try:
+            return settings.break_glass_on(self.store._settings_raw() or {})
+        except StoreError:
+            return True
+
+    def password_ok(self, given):
+        """The shared password, compared as SHA-256 digests (constant time,
+        no length leak)."""
+        if not self.password_digest:
+            return False
+        return hmac.compare_digest(hashlib.sha256(given.encode("utf-8", "replace")).digest(), self.password_digest)
+
+    def principal_for(self, uid):
+        """The Principal a recorded id stands for now, or None (an unknown
+        or disabled account). "_breakglass", "_api" and "_open" are the
+        admin-equivalent principals."""
+        if not isinstance(uid, str):
+            return None
+        if uid.startswith("_"):
+            return Principal(uid[1:]) if uid[1:] in Principal.LABELS else None
+        user = self.users.get(uid)
+        return Principal("user", user) if user and not user["disabled"] else None
+
+    def may_view(self, slug, uid):
+        """Does the account `uid` hold at least viewer on the trip right now?
+        The same rule as every trip route (trip_role_for)."""
+        p = self.principal_for(uid)
+        if p is None:
+            return False
+        try:
+            return trip_role_for(self, p, slug) is not None
+        except StoreError:
+            return False
+
+    def display_name(self, uid):
+        """A name for the person (or job) behind an activity line."""
+        if uid == "_job":
+            return "Wanderlost"
+        p = self.principal_for(uid)
+        if p is None:
+            return "Someone"
+        return p.describe()["display_name"] or (p.user or {}).get("username") or "Someone"
+
+    def on_activity(self, slug, record):
+        """Store hook: a save landed on `slug` and was logged. Streams on
+        the trip get a `changed` event with the activity line's facts."""
+        if not self.live.stream_count(slug):
+            return
+        uid = record.get("user_id")
+        self.live.publish(slug, "changed", {
+            "record_id": record.get("record_id"), "kind": record.get("action"), "field": record.get("field"),
+            "user_id": uid, "display_name": self.display_name(uid), "ts": record.get("ts")})
+
+    def bearer_ok(self, header):
+        """`Authorization: Bearer <token>` matching WANDERLOST_API_TOKEN."""
+        if not self.api_token_digest:
+            return False
+        scheme, _, given = (header or "").strip().partition(" ")
+        given = given.strip()
+        if scheme.lower() != "bearer" or not given:
+            return False
+        return hmac.compare_digest(hashlib.sha256(given.encode()).digest(), self.api_token_digest)
+
+
+
+class Principal:
+    """Who a request acts for.
+
+    kind: "user" (a signed-in account), "breakglass" (the shared password),
+    "api" (the bearer token) or "open" (no sign-in configured at all). Only
+    "user" can be a non-admin; the other three are admin-equivalent and are
+    recorded under the ids "_breakglass", "_api" and "_open"."""
+
+    LABELS = {"breakglass": "Shared password", "api": "API token", "open": "Open access"}
+
+    def __init__(self, kind, user=None, session=None):
+        self.kind, self.user, self.session = kind, user, session
+
+    @property
+    def id(self):
+        return self.user["id"] if self.user else "_" + self.kind
+
+    @property
+    def is_admin(self):
+        return self.kind != "user" or bool(self.user.get("is_admin"))
+
+    def describe(self):
+        u = self.user or {}
+        return {"kind": self.kind, "id": self.id, "username": u.get("username"),
+                "display_name": u.get("display_name") or self.LABELS.get(self.kind, ""),
+                "is_admin": self.is_admin}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "Wanderlost/" + __version__
+    sys_version = ""  # F7: keep the Python version out of the Server header
+    protocol_version = "HTTP/1.1"
+    app = None  # set by make_server
+
+    # -- plumbing -----------------------------------------------------------
+
+    def log_message(self, fmt, *args):
+        """Every log line the handler writes (requests, errors, our own
+        notes) passes here. Share-link tokens are redacted: /s/<token>
+        becomes /s/…, however the path was spelled."""
+        if os.environ.get("WANDERLOST_QUIET"):
+            return
+        line = OIDC_QUERY_SECRETS.sub(r"\1…", sharelink.redact(fmt % args))  # the callback's code and state too
+        sys.stderr.write("%s %s\n" % (self.log_date_time_string(), line))
+
+    def _headers(self, status, ctype, length, extra=None):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(length))
+        # Defaults, which `extra` may override (the share-link pages send
+        # their own policy and Referrer-Policy: no-referrer); each once.
+        h = {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": self.app.csp,
+             "X-Frame-Options": "SAMEORIGIN", "Referrer-Policy": "strict-origin-when-cross-origin"}
+        h.update(extra or {})
+        for k, v in h.items():
+            for one in (v if isinstance(v, list) else [v]):  # a list: the header repeated (Set-Cookie)
+                self.send_header(k, one)
+        self.end_headers()
+
+    def send_bytes(self, status, ctype, body, extra=None):
+        self._headers(status, ctype, len(body), extra)
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def send_json(self, status, obj, extra=None):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        h = {"Cache-Control": "no-store"}
+        h.update(extra or {})
+        self.send_bytes(status, "application/json; charset=utf-8", body, h)
+
+    def send_error_json(self, status, message):
+        self.send_json(status, {"error": message})
+
+    def read_body(self, limit):
+        try:
+            length = int(self.headers.get("Content-Length") or "x")
+        except ValueError:
+            raise StoreError(411, "Content-Length required")
+        if length < 0 or length > limit:
+            # Drain nothing; close the connection instead of reading a huge body.
+            self.close_connection = True
+            raise StoreError(413, "request body too large (limit %d MB)" % (limit // (1024 * 1024) or 1))
+        body = self.rfile.read(length)
+        self._body_pending = False
+        return body
+
+    def read_body_to(self, f, limit):
+        """Copy the request body to the open file f in chunks (never all in
+        memory); 413 before reading anything when it is over the limit."""
+        try:
+            length = int(self.headers.get("Content-Length") or "x")
+        except ValueError:
+            raise StoreError(411, "Content-Length required")
+        if length < 0 or length > limit:
+            self.close_connection = True
+            raise StoreError(413, "the file is too large (limit %d MB)" % (limit // (1024 * 1024) or 1))
+        left = length
+        while left:
+            chunk = self.rfile.read(min(left, 1 << 20))
+            if not chunk:
+                self.close_connection = True
+                raise StoreError(400, "the upload ended early")
+            f.write(chunk)
+            left -= len(chunk)
+        self._body_pending = False
+        return length
+
+    def send_stream(self, ctype, filename, produce):
+        """Stream a generated download with chunked transfer encoding:
+        produce(out) writes to `out` as it goes, so a large archive never
+        sits in memory. Errors before the first byte surface normally; a
+        failure mid-stream drops the connection without the final chunk,
+        so the client sees a failed download, never a truncated "success"."""
+        self.send_response(200)
+        for k, v in (("Content-Type", ctype), ("Transfer-Encoding", "chunked"),
+                     ("Content-Disposition", 'attachment; filename="%s"' % filename),
+                     ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
+                     ("Content-Security-Policy", self.app.csp), ("X-Frame-Options", "SAMEORIGIN"),
+                     ("Referrer-Policy", "strict-origin-when-cross-origin")):
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        out = ChunkedWriter(self.wfile)
+        try:
+            produce(out)
+            out.finish()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except Exception as e:
+            self.log_message("download %s failed: %r", filename, e)
+            self.close_connection = True
+
+    def read_json(self):
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        raw = self.read_body(MAX_JSON)
+        if not raw:
+            return {}
+        if ctype != "application/json":
+            raise StoreError(415, "send JSON with Content-Type: application/json")
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            raise StoreError(400, "invalid JSON")
+
+    def cookie(self, name):
+        c = SimpleCookie()
+        try:
+            c.load(self.headers.get("Cookie") or "")
+        except Exception:
+            return ""
+        return c[name].value if name in c else ""
+
+    def cookie_token(self):
+        return self.cookie("wl_session")
+
+    # -- dispatch -----------------------------------------------------------
+
+    def do_GET(self):
+        self.handle_any("GET")
+
+    def do_HEAD(self):
+        self.handle_any("GET")
+
+    def do_POST(self):
+        self.handle_any("POST")
+
+    def do_PATCH(self):
+        self.handle_any("PATCH")
+
+    def do_PUT(self):
+        self.handle_any("PUT")
+
+    def do_DELETE(self):
+        self.handle_any("DELETE")
+
+    def handle_any(self, method):
+        # Security sweep F1 (Dec 4): if this request carries a body the
+        # route never reads, the leftover bytes would be parsed as the
+        # next request on a keep-alive connection (request smuggling).
+        # The flag is set here, cleared by read_body / read_body_to when
+        # the body is consumed, and a response sent with it still set
+        # closes the connection instead (the finally below).
+        self._body_pending = self._request_body_pending()
+        try:
+            return self._dispatch(method)
+        finally:
+            if self._body_pending:
+                self.close_connection = True
+
+    def _request_body_pending(self):
+        te = (self.headers.get("Transfer-Encoding") or "").strip().lower()
+        if te and te != "identity":
+            return True
+        try:
+            return int(self.headers.get("Content-Length") or 0) > 0
+        except ValueError:
+            return True
+
+    def _dispatch(self, method):
+        url = urllib.parse.urlsplit(self.path)
+        path = urllib.parse.unquote(url.path)
+        query = dict(urllib.parse.parse_qsl(url.query))
+        self.principal = None
+        try:
+            if path == "/login":
+                return self.login(method)
+            if path == "/login/2fa":
+                return self.second_factor(method)
+            if path == "/oidc/start" and method == "GET":
+                return self.oidc_start()
+            if path == oidc.CALLBACK_PATH and method == "GET":
+                return self.oidc_callback(query)
+            if path == "/logout" and method == "POST":
+                return self.logout()
+            if path == "/setup":
+                return self.bootstrap(method)
+            if path == "/redeem":
+                return self.redeem(method)
+            if path.startswith("/static/"):
+                return self.static(path[len("/static/"):])
+            if path == "/sw.js" and method == "GET":
+                return self.service_worker()
+            if path == "/s" or path.startswith("/s/"):
+                # Share links (U4): outside the sign-in, read-only, and never
+                # with a principal. The token alone is the permission.
+                return self.shared(method, path[len("/s/"):])
+            self.principal = self.require_user(path)
+            if not self.principal:
+                if path.startswith("/api/") or path.startswith("/files/"):
+                    return self.send_error_json(401, "sign in required")
+                return self.send_bytes(303, "text/plain", b"", {"Location": "/login"})
+            if path in ("/", "/index.html"):
+                return self.index()
+            if path.startswith("/files/") and method == "GET":
+                return self.serve_file(path[len("/files/"):])
+            if path.startswith("/api/"):
+                if method != "GET" and not self.csrf_ok(self.headers.get("X-Wanderlost")):
+                    # Signed-in browsers send their session's CSRF token in
+                    # X-Wanderlost; bearer-token and open-mode calls send "1".
+                    # A custom header cannot be sent cross-site without a CORS
+                    # preflight, which this server never grants.
+                    return self.send_json(403, {"error": "missing or stale X-Wanderlost header (reload the page)",
+                                                "code": "csrf"})
+                return self.api(method, path[len("/api/"):].strip("/").split("/"), query)
+            self.send_error_json(404, "not found")
+        except ConflictError as e:
+            self.send_json(409, self.conflict_body(e.info))
+        except StoreError as e:
+            self.send_error_json(e.status, e.message)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:  # pragma: no cover - last-resort guard
+            self.log_message("error: %r", e)
+            try:
+                self.send_error_json(500, "internal error")
+            except Exception:
+                pass
+
+    # -- auth ---------------------------------------------------------------
+
+    def require_user(self, path, touch=True):
+        """The one access check for everything behind the gate (pages, API,
+        files): the Principal this request acts for, or None (signed out).
+
+        Open (an admin-equivalent "open" principal) when no account exists and
+        no shared password is set. Otherwise a live session cookie for an
+        enabled account or for the break-glass password while it is allowed,
+        or, for /api/ routes and /files/ reads only, the bearer token.
+        What the principal may do with a trip is require_trip_role()'s job."""
+        app = self.app
+        if not app.gate_on:
+            return Principal("open")
+        sess = app.sessions.get(self.cookie_token(), touch=touch)
+        if sess:
+            if sess["kind"] == "breakglass" and app.break_glass_active():
+                return Principal("breakglass", session=sess)
+            if sess["kind"] == "user":
+                user = app.users.get(sess["user_id"])
+                if user and not user["disabled"]:
+                    return Principal("user", user, sess)
+            app.sessions.revoke(key=sess["key"])  # disabled account, or break-glass switched off
+        token_route = path.startswith("/api/") or (path.startswith("/files/") and self.command in ("GET", "HEAD"))
+        if token_route and app.bearer_ok(self.headers.get("Authorization")):
+            return Principal("api")
+        return None
+
+    def csrf_ok(self, given):
+        """A state-changing request's X-Wanderlost header: the session's own
+        CSRF token for a cookie session, "1" for bearer-token and open calls."""
+        p = self.principal
+        given = given or ""
+        if p is not None and p.session:
+            return bool(given) and hmac.compare_digest(given.encode("utf-8", "replace"), p.session["csrf"].encode())
+        return given == "1"
+
+    def require_admin(self):
+        if not self.principal.is_admin:
+            raise StoreError(403, "only an admin can do that")
+
+    def trip_role(self, slug):
+        """The principal's role on a trip: "admin", "owner", "editor",
+        "viewer" or None. 404 when there is no such trip (for everyone)."""
+        return trip_role_for(self.app, self.principal, slug, self.log_message)
+
+    def can_see(self, slug):
+        try:
+            return self.trip_role(slug) is not None
+        except StoreError:
+            return False
+
+    def require_trip_role(self, slug, minimum):
+        """Raise unless the principal holds at least `minimum` on the trip.
+        Someone with no access gets the same 404 as for a trip that does not
+        exist, so trip names cannot be probed."""
+        role = self.trip_role(slug)
+        if role is None:
+            raise StoreError(404, "no such trip")
+        if auth.ROLE_RANK[role] < auth.ROLE_RANK[minimum]:
+            if role == "viewer":
+                raise StoreError(403, "you can view this trip but not change it")
+            raise StoreError(403, "only the trip's owner can do that")
+        return role
+
+    def log(self, slug, action, record_id=None, field=None, old=None, new=None, version=None):
+        self.app.store.append_activity(slug, self.principal.id if self.principal else "_system",
+                                       action, record_id, field, old, new, version)
+
+    def mutate(self, slug, fn):
+        """store.mutate with this principal recorded in the record stamps."""
+        return self.app.store.mutate(slug, fn, by=self.principal.id if self.principal else None)
+
+    # -- versions and conflicts (U3; see store.py) -----------------------------
+
+    def who(self, uid):
+        """A name for a conflict message: "You" for this same account."""
+        if uid and self.principal and uid == self.principal.id:
+            return "You"
+        return self.app.display_name(uid) if uid else "Someone"
+
+    def conflict_body(self, info):
+        """The 409 reply: the store's conflict info plus names and a sentence,
+        e.g. "Emily edited this entry since you opened it"."""
+        body = dict(info)
+        body["updated_by_name"] = self.who(info.get("updated_by"))
+        for c in body.get("clashes", []):
+            c["by_name"] = self.who(c.get("by"))
+        # Name whoever set the clashing value; for a delete or a move, the
+        # record's last editor.
+        clashes = body.get("clashes") or []
+        who = clashes[0]["by_name"] if clashes else body["updated_by_name"]
+        if who == "You":
+            who = "You (in another tab or device)"
+        what = KIND_WORDS.get(info.get("kind"), "item")
+        body["error"] = "%s edited this %s since you opened it" % (who, what)
+        return body
+
+    def merge_body(self, report):
+        if not report:
+            return None
+        return dict(report, by_name=self.who(report.get("by")))
+
+
+    # -- sign-in pages --------------------------------------------------------
+
+    def is_https(self):
+        if self.app.config.secure_cookies:
+            return True
+        proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        fwd = (self.headers.get("Forwarded") or "").lower()
+        return proto == "https" or "proto=https" in fwd.replace(" ", "")
+
+    def cookie_attrs(self, same_site="Lax"):
+        return "; Path=/; HttpOnly; SameSite=%s%s" % (same_site, "; Secure" if self.is_https() else "")
+
+    def session_cookie(self, token):
+        return "wl_session=%s%s; Max-Age=%d" % (token, self.cookie_attrs(), auth.SESSION_ABSOLUTE)
+
+    def clear_session_cookie(self):
+        return "wl_session=%s; Max-Age=0" % self.cookie_attrs()
+
+    def client_ip(self):
+        return self.client_address[0] if self.client_address else "?"
+
+    def is_local(self):
+        """Did this request reach the app directly from a local source? From
+        the TCP peer, never a header a remote client controls (locality.py)."""
+        return self.app.config.locality.request_is_local(self.client_ip(), self.headers.get("X-Forwarded-For"))
+
+    def password_allowed(self):
+        """May this request use the password sign-in (and the pages that set
+        a password)? Always while OIDC is off (the app works as it did);
+        with OIDC on, only for local requests."""
+        return not self.app.oidc.enabled or self.is_local()
+
+    def start_session(self, user_id, kind, method=None):
+        """A fresh session (a new ID every sign-in: no fixation); any session
+        the browser already held is ended. Returns (Set-Cookie value, session)."""
+        old = self.cookie_token()
+        if old:
+            self.app.sessions.revoke(old)
+        token, sess = self.app.sessions.create(user_id, kind, method)
+        return self.session_cookie(token), sess
+
+    def short_cookie(self, name, value, max_age, same_site="Lax"):
+        return "%s=%s%s; Max-Age=%d" % (name, value, self.cookie_attrs(same_site), max_age)
+
+    def form_token(self):
+        """The sign-in forms' CSRF defence (double submit): a random value in
+        a SameSite=Strict cookie that the form must echo. A cross-site post
+        carries no such cookie. Returns (token, Set-Cookie or None)."""
+        have = self.cookie("wl_form")
+        if have and re.match(r"^[A-Za-z0-9_-]{20,100}$", have):
+            return have, None
+        token = secrets.token_urlsafe(24)
+        return token, "wl_form=%s%s; Max-Age=86400" % (token, self.cookie_attrs("Strict"))
+
+    def read_form(self):
+        raw = self.read_body(8192).decode("utf-8", "replace")
+        form = {k: v[0] for k, v in urllib.parse.parse_qs(raw, keep_blank_values=True).items()}
+        have = self.cookie("wl_form")
+        given = form.get("form_token", "")
+        form["_form_ok"] = bool(have and given) and hmac.compare_digest(have.encode(), given.encode())
+        return form
+
+    def form_page(self, status, title, action, fields, button, message="", foot="", script="", extra=None,
+                  top="", button_class=" primary"):
+        token, set_cookie = self.form_token()
+        msg = ('<p class="login-error" role="alert">%s</p>' % html.escape(message)) if message else ""
+        body = FORM_PAGE % {"title": html.escape(title), "action": action, "message": msg,
+                            "form_token": token, "fields": fields, "button": html.escape(button),
+                            "foot": foot, "script": script, "top": top, "button_class": button_class}
+        headers = {"Cache-Control": "no-store"}
+        headers.update(extra or {})
+        if set_cookie:
+            headers["Set-Cookie"] = [set_cookie] + ([headers["Set-Cookie"]] if "Set-Cookie" in headers else [])
+        self.send_bytes(status, "text/html; charset=utf-8", body.encode("utf-8"), headers)
+
+    def login_page(self, status=200, message="", extra=None):
+        """The sign-in page: "Sign in with Authelia" whenever OIDC is on, and
+        the password form only where a password may be used."""
+        oidc_on = self.app.oidc.enabled
+        top = OIDC_BUTTON if oidc_on else ""
+        if not self.password_allowed():
+            body = LINK_PAGE % {"title": "sign in", "script": "", "top": top, "foot": LOCAL_ONLY_NOTE,
+                                "message": ('<p class="login-error" role="alert">%s</p>' % html.escape(message))
+                                if message else ""}
+            h = {"Cache-Control": "no-store"}
+            h.update(extra or {})
+            return self.send_bytes(status, "text/html; charset=utf-8", body.encode("utf-8"), h)
+        if oidc_on:
+            top += PASSWORD_DIVIDER
+        bg = self.app.break_glass_active()
+        hint = ('<p class="small muted">Leave the username empty to sign in with the shared password.</p>'
+                if bg else "")
+        fields = LOGIN_FIELDS % {"required": "" if bg else "required", "hint": hint}
+        foot = '<p class="small muted"><a href="/redeem">Have a setup code?</a></p>'
+        self.form_page(status, "sign in", "/login", fields, "Sign in", message, foot, extra=extra, top=top,
+                       button_class="" if oidc_on else " primary")
+
+    def local_only_refusal(self):
+        """A password route asked for from outside while OIDC is on."""
+        self.close_connection = True  # the body, if any, is not read
+        return self.login_page(403, LOCAL_ONLY_ERROR)
+
+    def login(self, method):
+        app = self.app
+        if not app.gate_on:
+            return self.send_bytes(303, "text/plain", b"", {"Location": "/"})
+        if method != "POST":
+            return self.login_page()
+        if not self.password_allowed():
+            return self.local_only_refusal()
+        form = self.read_form()
+        if not form["_form_ok"]:
+            return self.login_page(400, "The sign-in form had expired. Please try again.")
+        username = form.get("username", "").strip().lower()[:64]
+        password = form.get("password", "")[:auth.MAX_PASSWORD]
+        keys = ["ip:" + self.client_ip(), "user:" + (username or "<shared>")]
+        wait = app.throttle.wait(keys)
+        if wait:
+            return self.login_page(429, "Too many failed sign-ins. Try again in %d seconds." % wait,
+                                   {"Retry-After": str(wait)})
+        principal = self.authenticate(username, password)
+        if not principal:
+            app.throttle.fail(keys)
+            return self.login_page(200, GENERIC_LOGIN_ERROR)
+        if principal.kind == "user":
+            # An account's password is only the first step: then its code
+            # (or, the first time, enrolling an authenticator app). The
+            # throttle is NOT cleared here (security sweep F2, Dec 4):
+            # the code step shares these counters, so clearing on a
+            # correct password would hand a password holder unlimited
+            # code guesses, one fresh pending sign-in at a time.
+            # second_factor clears them when the code succeeds.
+            return self.begin_second_factor(principal.user)
+        app.throttle.clear(keys)
+        cookie, _ = self.start_session(None, principal.kind, "password")
+        self.send_bytes(303, "text/plain", b"", {"Location": "/", "Set-Cookie": cookie})
+
+    # -- two-factor step (password sign-ins) -------------------------------------
+
+    def begin_second_factor(self, user):
+        """Password accepted: hand the browser a short-lived pending sign-in
+        (wl_2fa) and send it to the code page. No session yet."""
+        token = self.app.pending_2fa.create(user["id"], enroll=not user.get("totp_secret"))
+        self.send_bytes(303, "text/plain", b"", {
+            "Location": "/login/2fa",
+            "Set-Cookie": self.short_cookie("wl_2fa", token, auth.PENDING_2FA_TTL, "Strict")})
+
+    def second_factor_page(self, status, pending, user, message="", extra=None):
+        esc = lambda v: html.escape(v, quote=True)  # noqa: E731
+        if pending["secret"] and not user.get("totp_secret"):
+            secret = pending["secret"]
+            fields = ENROLL_FIELDS % {"username": esc(user["username"]), "secret": esc(secret),
+                                      "grouped": esc(totp.group(secret)),
+                                      "uri": esc(totp.otpauth_uri(secret, user["username"]))}
+            title, button = "set up two-step sign-in", "Confirm and sign in"
+        else:
+            fields = VERIFY_FIELDS % {"username": esc(user["username"])}
+            title, button = "two-step sign-in", "Sign in"
+        foot = '<p class="small muted"><a href="/login">Start again</a></p>'
+        self.form_page(status, title, "/login/2fa", fields, button, message, foot, extra=extra)
+
+    def second_factor(self, method):
+        """GET/POST /login/2fa: the code (or the enrollment) after a password."""
+        app = self.app
+        if not self.password_allowed():
+            return self.local_only_refusal()
+        clear = self.short_cookie("wl_2fa", "", 0, "Strict")
+        pending = app.pending_2fa.get(self.cookie("wl_2fa"))
+        user = app.users.get(pending["user_id"]) if pending else None
+        if not pending or not user or user["disabled"]:
+            if pending:
+                app.pending_2fa.drop(pending["key"])
+            if method == "POST":
+                self.close_connection = True
+            return self.send_bytes(303, "text/plain", b"", {"Location": "/login", "Set-Cookie": clear})
+        if method != "POST":
+            return self.second_factor_page(200, pending, user)
+        form = self.read_form()
+        if not form["_form_ok"]:
+            return self.second_factor_page(400, pending, user, "The form had expired. Please try again.")
+        keys = ["ip:" + self.client_ip(), "user:" + user["username"]]
+        wait = app.throttle.wait(keys)
+        if wait:
+            return self.second_factor_page(429, pending, user, "Too many failed attempts. Try again in %d seconds."
+                                           % wait, {"Retry-After": str(wait)})
+        code = form.get("code", "")[:16]
+        enrolling = bool(pending["secret"]) and not user.get("totp_secret")
+        if enrolling:
+            ok = app.users.enroll_totp(user["id"], pending["secret"], code)
+        else:
+            ok = app.users.accept_totp(user["id"], code)
+        if not ok:
+            app.throttle.fail(keys)
+            if app.pending_2fa.failed(pending["key"]):
+                return self.login_page(200, "Too many wrong codes. Please sign in again.", {"Set-Cookie": clear})
+            return self.second_factor_page(200, pending, user, "That code is not right (or was already used). "
+                                                               "Wait for the next one and try again.")
+        app.pending_2fa.drop(pending["key"])
+        app.throttle.clear(keys)
+        if enrolling:
+            self.log_message("2fa enrolled for account %s", user["id"])
+        cookie, _ = self.start_session(user["id"], "user", "password")
+        self.send_bytes(303, "text/plain", b"", {"Location": "/", "Set-Cookie": [cookie, clear]})
+
+    # -- OpenID Connect (oidc.py) ------------------------------------------------------
+
+    def oidc_start(self):
+        app = self.app
+        if not app.oidc.enabled:
+            return self.send_error_json(404, "not found")
+        try:
+            url, state = app.oidc.start(self.headers.get("Host"))
+        except oidc.OIDCError as e:
+            self.log_message("oidc start failed: %s", e)
+            return self.login_page(502, "Authelia could not be reached. Please try again later.")
+        self.send_bytes(303, "text/plain", b"", {
+            "Location": url, "Set-Cookie": self.short_cookie("wl_oidc", state, oidc.PENDING_TTL)})
+
+    def oidc_callback(self, query):
+        """The provider sends the browser back here. The state must match
+        this browser's cookie and a pending sign-in (single use); then the
+        code is exchanged and the tokens verified (oidc.Client.finish), and
+        the identity resolved to an account (UserStore.oidc_account)."""
+        app = self.app
+        if not app.oidc.enabled:
+            return self.send_error_json(404, "not found")
+        clear = {"Set-Cookie": self.short_cookie("wl_oidc", "", 0)}
+        state = query.get("state", "")
+        have = self.cookie("wl_oidc")
+        if not state or not have or not hmac.compare_digest(state.encode("utf-8", "replace"), have.encode()):
+            self.log_message("oidc callback refused: state missing or not this browser's")
+            app.oidc.take_pending(state)  # a state seen without its cookie is burned
+            return self.login_page(400, GENERIC_OIDC_ERROR, clear)
+        rec = app.oidc.take_pending(state)
+        if rec is None:
+            self.log_message("oidc callback refused: unknown, used or expired state")
+            return self.login_page(400, GENERIC_OIDC_ERROR, clear)
+        if query.get("error"):
+            self.log_message("oidc provider answered error=%s", query.get("error", "")[:100])
+            return self.login_page(400, "Sign-in with Authelia was cancelled or refused.", clear)
+        try:
+            claims = app.oidc.finish(rec, query.get("code", ""))
+        except oidc.OIDCError as e:
+            self.log_message("oidc sign-in failed: %s", e)
+            return self.login_page(502, GENERIC_OIDC_ERROR, clear)
+        try:
+            user, how = app.users.oidc_account(claims)
+        except StoreError as e:
+            self.log_message("oidc sign-in not mapped to an account: %s", e.message)
+            return self.login_page(e.status if e.status in (403, 409) else 400, e.message, clear)
+        if user["disabled"]:
+            return self.login_page(403, "That account is disabled.", clear)
+        if how != "sub":
+            self.log_message("oidc identity %s account %s (by %s)", "created as" if how == "created" else "linked to",
+                             user["id"], how)
+        cookie, _ = self.start_session(user["id"], "user", "oidc")
+        self.send_bytes(303, "text/plain", b"", {"Location": "/", "Set-Cookie": [cookie, clear["Set-Cookie"]]})
+
+    def authenticate(self, username, password):
+        """A Principal for good credentials, else None. An empty username
+        means the shared break-glass password. Every path that looks up an
+        account runs one scrypt verification, against a dummy hash when the
+        account is unknown, disabled or has no password yet, so the time
+        taken does not tell whether a username exists."""
+        app = self.app
+        if not username:
+            if app.break_glass_active() and app.password_ok(password):
+                return Principal("breakglass")
+            return None
+        user = app.users.by_username(username)
+        usable = bool(user and user["pw_hash"] and not user["disabled"])
+        stored = user["pw_hash"] if usable else auth.dummy_hash()
+        ok = auth.verify_password(password, stored)
+        if not (ok and usable):
+            return None
+        if auth.needs_rehash(user["pw_hash"]):
+            try:
+                app.users.set_password_hash(user["id"], auth.hash_password(password))
+            except (StoreError, OSError):
+                pass
+        return Principal("user", user)
+
+    def logout(self):
+        """POST /logout from the page's form: the session's CSRF token rides
+        in the form field "csrf" (or the X-Wanderlost header)."""
+        sess = self.app.sessions.get(self.cookie_token())
+        if sess:
+            raw = self.read_body(4096).decode("utf-8", "replace")
+            given = urllib.parse.parse_qs(raw).get("csrf", [""])[0] or self.headers.get("X-Wanderlost") or ""
+            if not hmac.compare_digest(given.encode("utf-8", "replace"), sess["csrf"].encode()):
+                return self.send_error_json(403, "missing or stale sign-out token (reload the page)")
+            self.app.sessions.revoke(key=sess["key"])
+        self.send_bytes(303, "text/plain", b"", {"Location": "/login", "Set-Cookie": self.clear_session_cookie()})
+
+    def bootstrap(self, method):
+        """The one-time first-admin form, only while no account exists. With
+        the shared password set it needs a break-glass sign-in first (so an
+        exposed server cannot be claimed by whoever arrives first); with no
+        password the app is open anyway, and so is this page."""
+        app = self.app
+        if not app.users.is_empty():
+            return self.send_error_json(404, "not found")
+        if not self.password_allowed():
+            return self.local_only_refusal()
+        p = self.require_user("/setup")
+        if not p or not p.is_admin:
+            return self.send_bytes(303, "text/plain", b"", {"Location": "/login"})
+        values = {"username": "", "display_name": ""}
+        if method != "POST":
+            return self.form_page(200, "set up", "/setup", SETUP_FIELDS % dict(values, min=auth.MIN_PASSWORD),
+                                  "Create admin account")
+        form = self.read_form()
+        values = {k: html.escape(form.get(k, "")[:80], quote=True) for k in values}
+        fields = SETUP_FIELDS % dict(values, min=auth.MIN_PASSWORD)
+        if not form["_form_ok"]:
+            return self.form_page(400, "set up", "/setup", fields, "Create admin account",
+                                  "The form had expired. Please try again.")
+        try:
+            pw = form.get("password", "")
+            if pw != form.get("confirm", ""):
+                raise StoreError(400, "the two passwords differ")
+            auth.check_new_password(pw)
+            user = app.users.create_first_admin(form.get("username", ""), form.get("display_name", ""),
+                                                auth.hash_password(pw))
+        except StoreError as e:
+            return self.form_page(e.status, "set up", "/setup", fields, "Create admin account", e.message)
+        if p.session:
+            app.sessions.revoke(key=p.session["key"])
+        return self.begin_second_factor(user)  # the new admin enrolls 2FA before the first session
+
+    def redeem(self, method):
+        """Redeem a setup code (new account or password reset): set the
+        password, burn the code, end the account's other sessions, then the
+        two-step code (enrolling one first if the account has none)."""
+        app = self.app
+        script = '<script src="/static/js/redeem.js" defer></script>'
+        fields = REDEEM_FIELDS % {"min": auth.MIN_PASSWORD}
+        if not self.password_allowed():
+            return self.local_only_refusal()
+        if method != "POST":
+            return self.form_page(200, "set your password", "/redeem", fields, "Set password", script=script)
+        form = self.read_form()
+        if not form["_form_ok"]:
+            return self.form_page(400, "set your password", "/redeem", fields, "Set password",
+                                  "The form had expired. Please try again.", script=script)
+        keys = ["ip:" + self.client_ip()]
+        wait = app.throttle.wait(keys)
+        if wait:
+            return self.form_page(429, "set your password", "/redeem", fields, "Set password",
+                                  "Too many failed attempts. Try again in %d seconds." % wait, script=script,
+                                  extra={"Retry-After": str(wait)})
+        try:
+            pw = form.get("password", "")
+            if pw != form.get("confirm", ""):
+                raise StoreError(400, "the two passwords differ")
+            auth.check_new_password(pw)
+            if not app.users.peek_token(form.get("token", "")):
+                app.throttle.fail(keys)
+                raise StoreError(400, "this setup code is not valid: it may have expired or been used already")
+            user = app.users.redeem_token(form.get("token", ""), auth.hash_password(pw))
+        except StoreError as e:
+            return self.form_page(e.status, "set your password", "/redeem", fields, "Set password", e.message,
+                                  script=script)
+        app.sessions.revoke_user(user["id"])
+        app.pending_2fa.drop_user(user["id"])
+        return self.begin_second_factor(user)  # then the code, or enrolling one
+
+    # -- static + files -----------------------------------------------------
+
+    def static(self, rel):
+        base = os.path.realpath(STATIC_DIR)
+        path = os.path.realpath(os.path.join(base, rel))
+        if not path.startswith(base + os.sep) or not os.path.isfile(path):
+            return self.send_error_json(404, "not found")
+        ctype = STATIC_TYPES.get(rel) or mimetypes.guess_type(path)[0] or "application/octet-stream"
+        if ctype.startswith("text/") or ctype in ("application/javascript", "application/manifest+json"):
+            ctype += "; charset=utf-8"
+        with open(path, "rb") as f:
+            body = f.read()
+        self.send_bytes(200, ctype, body, {"Cache-Control": "no-cache"})
+
+    def service_worker(self):
+        """static/sw.js at /sw.js, with its cache version and precache list
+        filled in. The version is a digest of every static file, so any
+        change to the app's files changes the worker's bytes: the browser
+        installs the new worker, which drops the old cache. It holds no
+        user data, so it is served outside the sign-in like /static/."""
+        version, files = static_manifest()
+        with open(os.path.join(STATIC_DIR, "sw.js"), encoding="utf-8") as f:
+            body = f.read()
+        body = body.replace("__CACHE_VERSION__", version, 1)
+        body = body.replace('["__PRECACHE__"]', json.dumps(["/"] + ["/static/" + r for r in files]), 1)
+        self.send_bytes(200, "text/javascript; charset=utf-8", body.encode("utf-8"),
+                        {"Cache-Control": "no-cache"})
+
+    def index(self):
+        """index.html with the saved theme on <html>, so the first paint
+        already uses it (no flash of the default theme)."""
+        with open(os.path.join(STATIC_DIR, "index.html"), encoding="utf-8") as f:
+            page = f.read()
+        theme = self.app.store.settings_or_defaults()["theme"]
+        page = page.replace('<html lang="en">', '<html lang="en" %s>' % settings.html_attributes(theme), 1)
+        self.send_bytes(200, "text/html; charset=utf-8", page.encode("utf-8"), {"Cache-Control": "no-store"})
+
+    def serve_file(self, rest):
+        slug, _, rel = rest.partition("/")
+        self.require_trip_role(slug, "viewer")
+        path = self.app.store.file_path(slug, rel)
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in UPLOAD_TYPES or not os.path.isfile(path):
+            raise StoreError(404, "no such file")
+        with open(path, "rb") as f:
+            body = f.read()
+        headers = {"Cache-Control": "private, max-age=300",
+                   "Content-Disposition": "inline"}
+        if ext == ".pdf":
+            # A PDF is a document: served inline from this origin, it
+            # must not be able to run script here (security sweep F9).
+            headers["Content-Security-Policy"] = "sandbox"
+        self.send_bytes(200, UPLOAD_TYPES[ext][0], body, headers)
+
+    # -- share links (U4; see sharelink.py) ------------------------------------
+
+    def shared(self, method, rest):
+        """GET /s/<token>            the trip's read-only page
+        GET /s/<token>/img/<name>  a cover or itinerary photo of that trip
+        GET /s/_/<asset>           the page's script, styles and Leaflet
+
+        Reads only: no session, no cookies, no principal, nothing written
+        (the trip is loaded without persisting normalisation). Anything else
+        under /s/ (unknown, expired or revoked token, another file, another
+        method) gets the one generic not-found answer."""
+        if method != "GET":
+            self.close_connection = True  # the body, if any, is not read
+            return self.share_send(405, "text/plain; charset=utf-8", b"method not allowed",
+                                   {"Allow": "GET, HEAD"})
+        parts = rest.split("/")
+        if len(parts) == 2 and parts[0] == sharelink.ASSET_PREFIX and parts[1] in sharelink.ASSETS:
+            rel = sharelink.ASSETS[parts[1]]
+            path = os.path.join(STATIC_DIR, rel)
+            ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
+            if ctype.startswith("text/") or ctype == "application/javascript":
+                ctype += "; charset=utf-8"
+            with open(path, "rb") as f:
+                return self.share_send(200, ctype, f.read())
+        if len(parts) not in (1, 3) or (len(parts) == 3 and parts[1] != "img"):
+            return self.share_gone()
+        slug = sharelink.resolve(self.app.store, parts[0])
+        if slug is None:
+            return self.share_gone()
+        try:
+            trip = self.app.store.load(slug, persist=False)
+        except StoreError:
+            return self.share_gone()
+        if len(parts) == 1:
+            page = sharelink.render(trip, parts[0], self.app.config.basemaps["streets"])
+            return self.share_send(200, "text/html; charset=utf-8", page.encode("utf-8"))
+        rel = "images/" + parts[2]
+        if rel not in sharelink.allowed_images(trip):
+            return self.share_gone()
+        try:
+            path = self.app.store.file_path(slug, rel)
+        except StoreError:
+            return self.share_gone()
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in IMAGE_EXTS or not os.path.isfile(path):
+            return self.share_gone()
+        with open(path, "rb") as f:
+            return self.share_send(200, UPLOAD_TYPES[ext][0], f.read(), {"Content-Disposition": "inline"})
+
+    def share_send(self, status, ctype, body, extra=None):
+        h = dict(sharelink.SHARE_HEADERS)
+        h["Content-Security-Policy"] = self.app.share_csp
+        h["X-Frame-Options"] = "DENY"
+        h.update(extra or {})
+        self.send_bytes(status, ctype, body, h)
+
+    def share_gone(self):
+        """The one answer for every link that does not work, whatever the
+        reason: same status, same bytes, same headers."""
+        self.share_send(404, "text/html; charset=utf-8", sharelink.NOT_FOUND_PAGE)
+
+    def share_link_api(self, method, slug):
+        """The owner's controls. GET: the link's state (never the hash).
+        POST {expires_days: 7 | 30 | null}: a new link, replacing the old;
+        the reply carries the token, the only time it is ever sent.
+        DELETE: revoke. Owner or admin (trip_route_minimum)."""
+        store = self.app.store
+        if method == "GET":
+            meta, _ = store.load_meta(slug)
+            return self.send_json(200, self.share_link_view(meta))
+        if method == "POST":
+            data = self.read_json()
+            if not isinstance(data, dict):
+                raise StoreError(400, "expected a JSON object")
+            days = sharelink.expiry_days(data.get("expires_days", "default"))
+            meta, token = store.update_meta(slug, lambda m: sharelink.mint(m, self.principal.id, days))
+            view = self.share_link_view(meta)
+            self.log(slug, "share-link", None, "share_link", None, view["expires_at"] or "no expiry")
+            return self.send_json(201, dict(view, token=token, path="/s/" + token))
+        if method == "DELETE":
+            meta, revoked = store.update_meta(slug, sharelink.revoke)
+            if revoked:
+                self.log(slug, "share-link-revoke", None, "share_link", "active", "revoked")
+            return self.send_json(200, self.share_link_view(meta))
+        raise StoreError(405, "method not allowed")
+
+    def share_link_view(self, meta):
+        st = sharelink.state(meta)
+        if st.get("created_by"):
+            st["created_by_name"] = self.app.display_name(st["created_by"])
+        st.setdefault("expires_at", None)
+        st["expiry_choices"] = list(sharelink.EXPIRY_CHOICES)
+        st["default_expiry"] = sharelink.DEFAULT_EXPIRY_DAYS
+        return st
+
+    # -- API ----------------------------------------------------------------
+
+    def api(self, method, parts, query):
+        store = self.app.store
+        cfg = self.app.config
+        p = self.principal
+        if parts[0] == "me":
+            return self.me_api(method, parts[1:])
+        if parts[0] == "users":
+            return self.users_api(method, parts[1:])
+        if parts == ["config"] and method == "GET":
+            return self.send_json(200, {
+                "version": __version__, "password": bool(cfg.password),
+                "tile_url": cfg.tile_url, "tile_attribution": cfg.tile_attribution,
+                "max_upload": cfg.max_upload, "max_import": cfg.max_import,
+                "upload_types": sorted(UPLOAD_TYPES), "image_types": list(IMAGE_EXTS),
+                "photo_source": photos.source_name(cfg.google_key),
+                "place_source": places.provider_name(cfg.google_key),
+                "basemaps": cfg.basemaps, "immich": self.app.immich.configured})
+        if parts == ["settings"]:
+            if method == "GET":
+                return self.send_json(200, store.load_settings())
+            if method == "PUT":
+                # App-wide: theme and categories are everyone's, and "auth"
+                # decides who can sign in. Admins only.
+                self.require_admin()
+                return self.send_json(200, self.update_settings(self.read_json()))
+            raise StoreError(405, "method not allowed")
+        if parts == ["settings", "categories", "rename"] and method == "POST":
+            self.require_admin()  # it rewrites entries in every trip
+            data = self.read_json()
+            if not isinstance(data, dict):
+                raise StoreError(400, "expected a JSON object")
+            return self.send_json(200, store.rename_category(data.get("from"), data.get("to"), by=p.id))
+        if parts[0] == "places":
+            return self.places_api(method, parts[1:], query)
+        if parts == ["search"]:
+            if method != "GET":
+                raise StoreError(405, "method not allowed")
+            return self.send_json(200, search.search(store, query.get("q", ""), allowed=self.can_see))
+        if parts == ["import"] and method == "POST":
+            return self.import_trip()
+        if parts == ["backup"] and method == "GET":
+            self.require_admin()  # every trip, and users.json
+            name = archive.backup_name()
+            return self.send_stream("application/zip", name + ".zip",
+                                    lambda out: archive.write_backup_zip(store, out, name))
+        if parts == ["sample"] and method == "POST":
+            from .sample import create_sample
+            trip = create_sample(store)
+            self.claim(trip["slug"], "create-trip")
+            return self.send_json(201, trip)
+        if parts[0] == "fx":
+            return self.fx_api(method, parts[1:])
+        if parts[0] == "immich":
+            return self.immich_api(method, parts[1:], query)
+        if parts[0] == "flights":
+            return self.flights_api(method, parts[1:])
+        if parts[0] == "flightlog":
+            return self.flightlog_api(method, parts[1:])
+        if parts[0] == "jobs":
+            self.require_admin()  # app-wide schedules; the photo sync touches every trip
+            return self.jobs_api(method, parts[1:])
+        if parts[0] != "trips":
+            raise StoreError(404, "not found")
+        if len(parts) == 1:
+            if method == "GET":
+                return self.send_json(200, {"trips": self.visible_trips()})
+            if method == "POST":
+                trip = store.create_trip(self.read_json(), owner_id=p.id if p.kind == "user" else None)
+                self.log(trip["slug"], "create-trip")
+                return self.send_json(201, trip)
+            raise StoreError(405, "method not allowed")
+        slug = parts[1]
+        rest = parts[2:]
+        # The trip permission check, for every route under /api/trips/<slug>,
+        # before anything is read or written: reads need viewer, writes
+        # editor, and deleting or sharing the owner (admins pass every check).
+        role = self.require_trip_role(slug, trip_route_minimum(method, rest))
+        if rest and rest[0] in ("access", "transfer", "leave", "activity"):
+            return self.trip_access_api(method, slug, rest, role)
+        if rest == ["share-link"]:
+            return self.share_link_api(method, slug)
+        if rest == ["presence"]:
+            return self.presence(method, slug)
+        if rest == ["events"] and method == "GET":
+            return self.events(slug)
+        if not rest:
+            if method == "GET":
+                return self.send_json(200, store.load(slug))
+            if method == "PATCH":
+                data = self.read_json()
+                base_version, base = save_base(data)
+                changes, report = {}, []
+
+                def patch(trip):
+                    old = trip["cover"]["file"] if trip.get("cover") else None
+                    fields, merge = store.check_save(slug, "trip", trip, data, base_version, base)
+                    report.append(merge)
+                    before = snapshot(trip, fields)
+                    apply_fields("trip", trip, fields)
+                    changes.update(changed(before, trip))
+                    return old if old and trip["cover"] is None else None
+                trip, removed = self.mutate(slug, patch)
+                if removed:
+                    store.remove_files(slug, [removed])
+                self.log_changes(slug, None, changes, trip.get("record_version"))
+                merge = self.merge_body(report[0])
+                # The reply is the trip, as before; "merge" only after a merge.
+                return self.send_json(200, dict(trip, merge=merge) if merge else trip)
+            if method == "DELETE":
+                store.delete_trip(slug, by=p.id)
+                return self.send_json(200, {"deleted": slug})
+            raise StoreError(405, "method not allowed")
+        if rest == ["days"] and method == "POST":
+            return self.create_item(slug, "day", None, self.read_json())
+        if len(rest) == 3 and rest[0] == "days" and rest[2] == "entries" and method == "POST":
+            return self.create_item(slug, "entry", rest[1], self.read_json())
+        if len(rest) == 1 and rest[0] in NEW_ITEM and method == "POST":
+            return self.create_item(slug, NEW_ITEM[rest[0]], None, self.read_json())
+        if len(rest) == 2 and rest[0] == "items":
+            if method == "PATCH":
+                return self.patch_item(slug, rest[1], self.read_json())
+            if method == "DELETE":
+                return self.delete_item(slug, rest[1], query_version(query))
+            raise StoreError(405, "method not allowed")
+        if len(rest) == 3 and rest[0] == "days" and rest[2] == "duplicate" and method == "POST":
+            self.drain_body()
+            trip, item = store.duplicate_day(slug, rest[1], by=p.id)
+            self.log(slug, "duplicate", item["id"], "day", rest[1], item["id"])
+            return self.send_json(201, {"trip": trip, "item": item})
+        if rest == ["export"] and method == "GET":
+            store.load(slug)  # a 404 / 422 here, before the download starts
+            name = "wanderlost-trip-%s-%s.zip" % (slug, time.strftime("%Y-%m-%d"))
+            return self.send_stream("application/zip", name, lambda out: archive.write_trip_zip(store, slug, out))
+        if rest == ["calendar.ics"] and method == "GET":
+            body = ics.trip_calendar(store.load(slug)).encode("utf-8")
+            return self.send_bytes(200, "text/calendar; charset=utf-8", body, {
+                "Cache-Control": "no-store",
+                "Content-Disposition": 'attachment; filename="%s"' % ics.filename(slug)})
+        if rest == ["shift-dates"] and method == "POST":
+            return self.shift_dates(slug, self.read_json())
+        if rest == ["move"] and method == "POST":
+            return self.move_item(slug, self.read_json())
+        if rest == ["upload"] and method == "POST":
+            return self.upload(slug, query)
+        if rest == ["fetch-photos"] and method == "POST":
+            self.drain_body()
+            return self.sync_photos(slug)
+        if len(rest) == 3 and rest[0] == "entries" and rest[2] == "fetch-photos" and method == "POST":
+            self.drain_body()
+            return self.fetch_entry_photos(slug, rest[1])
+        if len(rest) == 3 and rest[0] == "entries" and rest[2] == "fetch-description" and method == "POST":
+            return self.fetch_description(slug, rest[1], self.read_json())
+        if len(rest) == 3 and rest[0] == "entries" and rest[2] == "immich-photos" and method == "POST":
+            return self.add_immich_photos(slug, rest[1], self.read_json())
+        raise StoreError(404, "not found")
+
+    # -- presence and live updates (U2; see live.py) ----------------------------
+
+    def presence(self, method, slug):
+        """POST {focus}: renew the caller's lease, answer the viewers.
+        GET: the viewers. Viewer access is checked by the caller (api())."""
+        app = self.app
+        p = self.principal
+        allowed = lambda uid: app.may_view(slug, uid)  # noqa: E731
+        if method == "GET":
+            return self.send_json(200, {"viewers": app.live.viewers(slug, allowed)})
+        if method != "POST":
+            raise StoreError(405, "method not allowed")
+        data = self.read_json()
+        if not isinstance(data, dict):
+            raise StoreError(400, "expected a JSON object")
+        viewers = app.live.heartbeat(slug, p.id, p.describe()["display_name"], data.get("focus"), allowed)
+        self.send_json(200, {"viewers": viewers, "ttl": app.live.ttl, "heartbeat": live.HEARTBEAT})
+
+    def stream_allowed(self, slug):
+        """Is the stream's principal still signed in, still the same, and
+        still at least a viewer of the trip? Checked before every frame, so
+        sign-out, a disabled account or a removed share ends the stream. It
+        does not touch the session's idle clock: an open stream alone does
+        not keep a session alive."""
+        try:
+            p = self.require_user("/api/", touch=False)
+            return bool(p) and p.id == self.principal.id and trip_role_for(self.app, p, slug) is not None
+        except StoreError:
+            return False
+
+    def events(self, slug):
+        """GET .../events: a Server-Sent Events stream for the trip.
+
+        The response has no length and Connection: close, so it ends when
+        either side closes. The thread waits on its subscription's queue for
+        up to the hub's keepalive interval: an event is written as it comes,
+        silence becomes a ": keepalive" comment. Before each write the access
+        is checked again and the socket is checked for a closed peer; a write
+        to a gone client fails with a connection error. Every way out runs
+        the same finally: unsubscribe, quietly (no traceback, no 500)."""
+        app = self.app
+        sub = app.live.subscribe(slug, self.principal.id)
+        if sub is None:
+            raise StoreError(503, "too many live update streams are open")
+        try:
+            self.send_response(200)
+            for k, v in (("Content-Type", "text/event-stream; charset=utf-8"), ("Cache-Control", "no-store"),
+                         ("Connection", "close"), ("X-Accel-Buffering", "no"),  # nginx: do not buffer
+                         ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", app.csp),
+                         ("X-Frame-Options", "SAMEORIGIN"), ("Referrer-Policy", "strict-origin-when-cross-origin")):
+                self.send_header(k, v)
+            self.end_headers()
+            self.close_connection = True
+            if self.command == "HEAD":
+                return
+            viewers = app.live.viewers(slug, lambda uid: app.may_view(slug, uid))
+            self.wfile.write(b"retry: 5000\n\n" + live.sse("presence", {"viewers": viewers}))
+            self.wfile.flush()
+            while True:
+                frame = sub.next(app.live.keepalive)
+                if frame is None or peer_closed(self.connection) or not self.stream_allowed(slug):
+                    break
+                self.wfile.write(frame or live.KEEPALIVE_FRAME)
+                self.wfile.flush()
+        except (OSError, ValueError):
+            pass  # the client went away (broken pipe, reset, closed file)
+        finally:
+            app.live.unsubscribe(sub)
+
+    def places_api(self, method, rest, query):
+        """Read-only place search (see places.py). The Google key, when set,
+        is used here on the server and never appears in an answer."""
+        if method != "GET":
+            raise StoreError(405, "method not allowed")
+        key = self.app.config.google_key
+        lang = query.get("lang", "")
+        try:
+            if rest == ["search"]:
+                near = query_point(query, required=False)
+                found = places.search_places(query.get("q", ""), near, key,
+                                             nearby=query.get("nearby") in ("1", "true"), lang=lang)
+                return self.send_json(200, {"provider": places.provider_name(key), "results": found})
+            if rest == ["reverse"]:
+                lat, lng = query_point(query, required=True)
+                return self.send_json(200, {"provider": places.provider_name(key),
+                                            "result": places.reverse_geocode(lat, lng, key, lang)})
+            if rest == ["details"]:
+                return self.send_json(200, {"provider": places.provider_name(key),
+                                            "result": places.place_details(query.get("id", ""), key, lang)})
+        except places.PlaceError as e:
+            raise StoreError(e.status, str(e))
+        except StoreError:
+            raise
+        except Exception as e:  # an answer shaped unlike the documented API
+            sys.stderr.write("place search failed: %s\n" % type(e).__name__)
+            raise StoreError(502, "the place search service sent an unexpected answer")
+        raise StoreError(404, "not found")
+
+    def shift_dates(self, slug, data):
+        """Move the trip's dates and every dated item by `days` (may be negative)."""
+        n = data.get("days") if isinstance(data, dict) else None
+        if not isinstance(n, int) or isinstance(n, bool) or abs(n) > MAX_SHIFT_DAYS:
+            raise StoreError(400, "days must be a whole number of days between -%d and %d" % (MAX_SHIFT_DAYS, MAX_SHIFT_DAYS))
+        trip, count = self.mutate(slug, lambda t: shift_trip_dates(t, n))
+        self.log(slug, "shift-dates", None, "days", None, n)
+        self.send_json(200, {"trip": trip, "shifted": count})
+
+    def flights_api(self, method, parts):
+        """The Flights tab's data (phase E1). Tracked flights live in
+        DATA_DIR/flights, auto-registered from trips on read; live status
+        only when a FlightAware key is configured. Writes are the
+        admin's: a refresh spends real lookup quota."""
+        app = self.app
+        fstore = flights.FlightStore(app.store.root)
+        now = scheduler.now_local()
+        stamp = now.replace(microsecond=0).isoformat()
+        if parts == []:
+            if method == "GET":
+                flights.sync_from_trips(app.store, fstore, now=stamp)
+                # The same visibility rule as /api/flightlog: a flight that
+                # belongs to a trip shows only to someone who may open that
+                # trip; flights added by hand (no trip) show to everyone.
+                visible = [r for r in fstore.list()
+                           if not (r.get("trip") or {}).get("slug") or self.can_see(r["trip"]["slug"])]
+                return self.send_json(200, {"configured": bool(app.config.flightaware_key),
+                                            "flights": visible})
+            if method == "POST":
+                self.require_admin()
+                data = self.read_json()
+                if not isinstance(data, dict):
+                    raise StoreError(400, "expected a JSON object")
+                airline = str(data.get("airline") or "").strip()
+                number = str(data.get("flight_number") or "").strip()
+                date = str(data.get("date") or "").strip()
+                ident = flights.build_ident(airline, number)
+                if not ident:
+                    raise StoreError(400, "an airline and a flight number are required")
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) or flights._parse_date(date) is None:
+                    raise StoreError(400, "a date (YYYY-MM-DD) is required")
+                rec = fstore.get(flights.flight_id(ident, date))
+                if rec is None:
+                    rec = flights.new_record(
+                        ident, date, airline=airline, flight_number=number,
+                        origin=str(data.get("origin") or "").strip().upper(),
+                        destination=str(data.get("destination") or "").strip().upper(),
+                        manual=True, now=stamp)
+                    fstore.put(rec)
+                return self.send_json(201, rec)
+            raise StoreError(405, "method not allowed")
+        if len(parts) == 1 and method == "DELETE":
+            self.require_admin()
+            if not fstore.delete(parts[0]):
+                raise StoreError(404, "no such tracked flight")
+            return self.send_json(200, {"ok": True})
+        if len(parts) == 2 and parts[1] == "refresh" and method == "POST":
+            self.require_admin()
+            rec = fstore.get(parts[0])
+            if rec is None:
+                raise StoreError(404, "no such tracked flight")
+            if not app.config.flightaware_key:
+                raise StoreError(400, "flight tracking is not configured (no FlightAware key)")
+            provider = flights.FlightAwareProvider(app.config.flightaware_key)
+            used, msg = flights.refresh_record(fstore, provider, rec, now)
+            return self.send_json(200, {"flight": fstore.get(parts[0]), "message": msg, "lookups": used})
+        raise StoreError(404, "not found")
+
+    def flightlog_api(self, method, parts):
+        """Claude's Flights subtab (phase E2): read-only. The list with its
+        stats, and one flight's detail, derived from the trips the caller
+        may open and the tracked-flight store. No lookups happen here —
+        live status comes only from the shared flights path (flights.py:
+        the flight-watch job and POST /api/flights/<id>/refresh)."""
+        if method != "GET":
+            raise StoreError(405, "method not allowed")
+        app = self.app
+        fstore = flights.FlightStore(app.store.root)
+        now = scheduler.now_local()
+        # The same idempotent registration the other subtab runs on read
+        # (it writes no lookups and no snapshots).
+        flights.sync_from_trips(app.store, fstore, now=now.replace(microsecond=0).isoformat())
+        entries = flightlog.gather(app.store, fstore, can_see=self.can_see)
+        configured = bool(app.config.flightaware_key)
+        if parts == []:
+            today = now.date().isoformat()
+            return self.send_json(200, {
+                "configured": configured, "today": today, "flights": entries,
+                "stats": flightlog.compute_stats(entries, today),
+                "airports": flightlog.airport_rows(entries)})
+        if len(parts) == 1:
+            out = flightlog.detail(entries, fstore, parts[0])
+            if out is None:
+                raise StoreError(404, "no such flight")
+            out["configured"] = configured
+            out["today"] = now.date().isoformat()
+            return self.send_json(200, out)
+        raise StoreError(404, "not found")
+
+    def fx_api(self, method, rest):
+        rates = self.app.fx
+        if not rest and method == "GET":
+            table = rates.get()
+            if table is None:
+                return self.send_json(200, {"available": False, "base": fx.BASE,
+                                            "error": rates.last_error or "exchange rates are not available yet"})
+            return self.send_json(200, dict(table, available=True))
+        if rest == ["refresh"] and method == "POST":
+            self.require_admin()
+            self.drain_body()
+            try:
+                table = rates.refresh()
+            except fx.FxError as e:
+                raise StoreError(502, "exchange rates could not be updated: %s" % e)
+            return self.send_json(200, dict(table, available=True))
+        if rest in ([], ["refresh"]):
+            raise StoreError(405, "method not allowed")
+        raise StoreError(404, "not found")
+
+    def create_item(self, slug, kind, day_id, data):
+        if not isinstance(data, dict):
+            raise StoreError(400, "expected a JSON object")
+        index = data.pop("index", None)
+        obj = blank(kind)
+        apply_fields(kind, obj, data)
+
+        def add(trip):
+            if kind == "entry" and day_id is None:
+                lst = trip[IDEAS]
+            elif kind == "entry":
+                dk, day, _, _ = find(trip, day_id)
+                if dk != "day":
+                    raise StoreError(404, "no day with id %r" % day_id)
+                lst = day["entries"]
+            else:
+                lst = trip[TRIP_LISTS[kind]]
+            pos = len(lst) if not isinstance(index, int) else max(0, min(index, len(lst)))
+            lst.insert(pos, obj)
+            return obj
+        trip, item = self.mutate(slug, add)
+        self.log(slug, "create", item["id"], kind)
+        self.send_json(201, {"trip": trip, "item": item})
+
+    def patch_item(self, slug, oid, data):
+        """PATCH an item's fields. With base_version (U3) the save is checked
+        against the record's version: see Store.check_save."""
+        base_version, base = save_base(data)
+        changes, report = {}, []
+        store = self.app.store
+
+        def patch(trip):
+            kind, obj, _, _ = find(trip, oid)
+            fields = data
+            if kind in VERSIONED:
+                fields, merge = store.check_save(slug, kind, obj, data, base_version, base)
+                report.append(merge)
+            before = snapshot(obj, fields)
+            apply_fields(kind, obj, fields)
+            changes.update(changed(before, obj))
+            return obj
+        trip, item = self.mutate(slug, patch)
+        self.log_changes(slug, oid, changes, item.get("version"))
+        out = {"trip": trip, "item": item}
+        merge = self.merge_body(report[0] if report else None)
+        if merge:
+            out["merge"] = merge
+        self.send_json(200, out)
+
+    def log_changes(self, slug, record_id, changes, version=None):
+        """One activity line for one save: the field, old and new values
+        when one field changed; field null and {field: value} objects when
+        several did; nothing when the save changed nothing. `version` is the
+        record's new version: the line lists every field the save changed,
+        which is what lets Store.check_save trust it."""
+        if len(changes) == 1:
+            (field, (old, new)), = changes.items()
+            self.log(slug, "update", record_id, field, old, new, version)
+        elif changes:
+            self.log(slug, "update", record_id, None,
+                     {k: v[0] for k, v in changes.items()}, {k: v[1] for k, v in changes.items()}, version)
+
+    def delete_item(self, slug, oid, base_version=None):
+        """DELETE an item. With ?base_version=N (U3), a record that changed
+        since the caller loaded it is not deleted: a 409, as for a save."""
+        store = self.app.store
+
+        def delete(trip):
+            kind, obj, container, parent = find(trip, oid)
+            if kind in VERSIONED:
+                store.check_version(kind, obj, base_version, "delete")
+            if container is None:  # the trip cover
+                parent["cover"] = None
+            else:
+                container.remove(obj)
+            return kind, files_in(kind, obj)
+        trip, (kind, removed) = self.mutate(slug, delete)
+        self.app.store.remove_files(slug, removed)
+        self.log(slug, "delete", oid, kind)
+        self.send_json(200, {"trip": trip, "deleted": oid})
+
+    def move_item(self, slug, data):
+        """Move an item to `index` within its list, or for an entry, within
+        the day given by `to` (another day moves it between days; "ideas"
+        moves it into the trip's Ideas list)."""
+        if not isinstance(data, dict):
+            raise StoreError(400, "expected a JSON object")
+        oid, to, index = data.get("id"), data.get("to"), data.get("index")
+        if not isinstance(index, int):
+            raise StoreError(400, "index must be an integer")
+        # U3: the moved record's version as the mover saw it. A record that
+        # changed since then is not moved (409), so a drag made on an old
+        # picture of the trip is confirmed first. Moving keeps the version.
+        base_version, _ = save_base({"base_version": data.get("base_version")})
+
+        def move(trip):
+            kind, obj, container, _ = find(trip, oid)
+            if kind in VERSIONED:
+                self.app.store.check_version(kind, obj, base_version, "move")
+            if container is None:
+                raise StoreError(400, "this item cannot be moved")
+            target = container
+            if to is not None:
+                if kind != "entry":
+                    raise StoreError(400, "only entries can move to another day")
+                if to == IDEAS:
+                    target = trip[IDEAS]
+                else:
+                    tk, day, _, _ = find(trip, to)
+                    if tk != "day":
+                        raise StoreError(404, "no day with id %r" % to)
+                    target = day["entries"]
+            container.remove(obj)
+            target.insert(max(0, min(index, len(target))), obj)
+            return obj
+        trip, item = self.mutate(slug, move)
+        self.log(slug, "move", oid, None, None, {"to": to, "index": index})
+        self.send_json(200, {"trip": trip, "item": item})
+
+    def upload(self, slug, query):
+        """Raw-body upload. Query: role=cover|photo|attachment|replace,
+        target=<item id> (or "trip" for trip documents), name=<file name>."""
+        store = self.app.store
+        role, target, name = query.get("role"), query.get("target", "trip"), query.get("name", "")
+        ext = os.path.splitext(name)[1].lower()
+        if ext not in UPLOAD_TYPES:
+            raise StoreError(415, "supported files: JPG, PNG, PDF, TXT")
+        if role in ("cover", "photo") and ext not in IMAGE_EXTS:
+            raise StoreError(415, "photos must be JPG or PNG")
+        store.load(slug)  # 404 before reading a large body
+        data = self.read_body(self.app.config.max_upload)
+        if not data:
+            raise StoreError(400, "empty file")
+        ctype, magic = UPLOAD_TYPES[ext]
+        if magic and not data.startswith(magic):
+            raise StoreError(415, "the file content does not match its %s extension" % ext)
+        if magic is None:
+            try:
+                text = data.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                raise StoreError(415, "text files must be UTF-8")
+            if "\x00" in text:
+                raise StoreError(415, "this does not look like a text file")
+        folder = "images" if role in ("cover", "photo") or (role == "replace" and ext in IMAGE_EXTS) else "attachments"
+        display = os.path.basename(name.replace("\\", "/"))[:200]
+
+        rel = store.save_file(slug, folder, display, data)
+        meta = {"file": rel, "name": display, "type": ctype.split(";")[0], "size": len(data), "uploaded": now_iso()}
+
+        def attach(trip):
+            removed = []
+            if role == "cover":
+                if trip.get("cover"):
+                    removed.append(trip["cover"]["file"])
+                caption = trip["cover"]["caption"] if trip.get("cover") else ""
+                trip["cover"] = {"id": new_id("photo"), "file": rel, "caption": caption}
+                return trip["cover"], removed
+            if role == "photo":
+                kind, obj, _, _ = find(trip, target)
+                if kind != "entry":
+                    raise StoreError(400, "photos attach to itinerary entries")
+                item = {"id": new_id("photo"), "file": rel, "caption": ""}
+                obj["photos"].append(item)
+                return item, removed
+            if role == "attachment":
+                if target == "trip":
+                    lst = trip["documents"]
+                else:
+                    kind, obj, _, _ = find(trip, target)
+                    if kind not in ATTACH_TARGETS:
+                        raise StoreError(400, "documents attach to the trip, entries, flights or reservations")
+                    lst = obj["attachments"]
+                item = {"id": new_id("attachment")}
+                item.update(meta)
+                lst.append(item)
+                return item, removed
+            if role == "replace":
+                kind, obj, _, _ = find(trip, target)
+                if kind not in ("photo", "attachment"):
+                    raise StoreError(400, "only photos and documents can be replaced")
+                if kind == "photo" and ext not in IMAGE_EXTS:
+                    raise StoreError(415, "photos must be JPG or PNG")
+                removed.append(obj["file"])
+                if kind == "photo":
+                    obj["file"] = rel
+                    # The user's own file now: a refetch must not remove it,
+                    # and the old picture's provenance and GPS no longer apply.
+                    for k in ("source", "source_url", "source_id", "lat", "lng"):
+                        obj.pop(k, None)
+                else:
+                    obj.update(meta)
+                return obj, removed
+            raise StoreError(400, "role must be cover, photo, attachment or replace")
+        try:
+            trip, (item, removed) = self.mutate(slug, attach)
+        except BaseException:
+            store.remove_files(slug, [rel])
+            raise
+        store.remove_files(slug, [r for r in removed if r])
+        self.log(slug, "upload", item["id"], role, None, rel)
+        self.send_json(201, {"trip": trip, "item": item})
+
+    def import_trip(self):
+        """POST /api/import: the raw bytes of a trip ZIP (see archive.py).
+        The body is spooled to a hidden file in DATA_DIR (same disk as the
+        trips, not memory), unpacked into a new trip folder, then removed."""
+        store = self.app.store
+        limit = self.app.config.max_import
+        fd, tmp = tempfile.mkstemp(prefix=".import-upload-", suffix=".zip", dir=store.root)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                if not self.read_body_to(f, limit):
+                    raise StoreError(400, "empty file")
+            result = archive.import_trip(store, tmp, limit, limit)
+        finally:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+        self.claim(result["slug"], "import")
+        trip = store.load(result["slug"])
+        self.send_json(201, {"trip": trip, "result": result})
+
+    # -- photo fetching -----------------------------------------------------
+
+    def drain_body(self):
+        """These POSTs take no body; read any that was sent (keep-alive)."""
+        if (self.headers.get("Content-Length") or "0").strip() != "0":
+            self.read_json()
+
+    def fetch_entry_photos(self, slug, eid):
+        trip = self.app.store.load(slug)
+        kind, entry, _, _ = find(trip, eid)
+        if kind != "entry":
+            raise StoreError(400, "photos are fetched for itinerary entries")
+        if not has_coords(entry):
+            raise StoreError(400, "this entry has no map location; set its coordinates first")
+        if not self.app.fetch_lock.acquire(blocking=False):
+            raise StoreError(409, "a photo fetch is already running; try again when it finishes")
+        try:
+            result = fetch_into_entry(self.app, slug, entry, only_if_empty=False)
+        finally:
+            self.app.fetch_lock.release()
+        if result["status"] == "fetched":
+            self.log(slug, "fetch-photos", eid, "photos", None, result["fetched"])
+        self.send_json(200, {"trip": self.app.store.load(slug), "result": result})
+
+    def fetch_description(self, slug, eid, data):
+        """Fill an entry's `description` (and `description_source`, the
+        article URL) from Wikipedia. Body, all optional: `wikipedia`
+        ("lang:Title" from place search), and `lat`, `lng`, `name` to use
+        instead of the saved ones (the editor may not be saved yet). Only
+        those two fields are written; `notes` is never touched."""
+        if not isinstance(data, dict):
+            raise StoreError(400, "expected a JSON object")
+        trip = self.app.store.load(slug)
+        kind, entry, _, _ = find(trip, eid)
+        if kind != "entry":
+            raise StoreError(400, "descriptions are fetched for itinerary entries")
+        wiki = data.get("wikipedia") or ""
+        name = data.get("name") or place_name(entry)
+        if not isinstance(wiki, str) or len(wiki) > 300 or not isinstance(name, str):
+            raise StoreError(400, "wikipedia and name must be strings")
+        lat, lng = (data.get("lat"), data.get("lng")) if "lat" in data or "lng" in data else (entry["lat"], entry["lng"])
+        if lat is not None or lng is not None:
+            try:
+                lat, lng = query_point({"lat": lat, "lng": lng}, required=True)
+            except StoreError:
+                raise StoreError(400, "lat and lng must be a valid point")
+        if not photos.split_wiki_ref(wiki)[1] and lat is None:
+            raise StoreError(400, "this entry has no map location; set it, or pick a search result first")
+        result = {"entry": eid, "status": "none"}
+        try:
+            found = photos.fetch_description(name.strip(), lat, lng, wiki)
+        except photos.FetchError as e:
+            found = None
+            result.update(status="error", message=str(e).replace("the photo source", "Wikipedia"))
+        except Exception as e:  # an answer shaped unlike the documented API
+            sys.stderr.write("description fetch for %s failed: %r\n" % (eid, e))
+            found = None
+            result.update(status="error", message="Wikipedia sent an unexpected answer")
+        if found:
+            def apply(t):
+                _, obj, _, _ = find(t, eid)
+                obj["description"] = found["text"]
+                obj["description_source"] = found["url"]
+                return obj
+            trip, item = self.mutate(slug, apply)
+            self.log(slug, "update", eid, "description", entry.get("description", ""), found["text"])
+            result.update(status="fetched", title=found["title"], url=found["url"])
+        elif result["status"] == "none":
+            result["message"] = "no Wikipedia article found for this place"
+        self.send_json(200, {"trip": trip, "result": result})
+
+    def sync_photos(self, slug):
+        """Fetch for every entry with coordinates and no photos, one at a time
+        (days in order, then the Ideas list)."""
+        self.app.store.load(slug)  # 404 first
+        if not self.app.fetch_lock.acquire(blocking=False):
+            raise StoreError(409, "a photo fetch is already running; try again when it finishes")
+        try:
+            summary, results = sync_trip_photos(self.app, slug)
+        finally:
+            self.app.fetch_lock.release()
+        if summary["fetched"]:
+            self.log(slug, "fetch-photos", None, "photos", None, summary["fetched"])
+        self.send_json(200, {"trip": self.app.store.load(slug), "summary": summary, "results": results})
+
+    # -- Immich ---------------------------------------------------------------
+
+    def immich_api(self, method, rest, query):
+        """Browse the configured Immich library. Read-only; the key never
+        appears in an answer. Everything but /status is a 404 when Immich
+        is not configured."""
+        client = self.app.immich
+        if method != "GET":
+            raise StoreError(405, "method not allowed")
+        if rest != ["status"]:
+            # The Immich library is the server owner's own photo collection.
+            self.require_admin()
+        try:
+            if rest == ["status"]:
+                return self.send_json(200, client.status())
+            if not client.configured:
+                raise StoreError(404, "Immich is not configured")
+            if rest == ["albums"]:
+                return self.send_json(200, {"albums": client.list_albums()})
+            if rest == ["photos"]:
+                given = [k for k in ("date", "album", "q") if query.get(k)]
+                if len(given) != 1:
+                    raise StoreError(400, "give exactly one of date=YYYY-MM-DD, album=<id> or q=<text>")
+                mode = given[0]
+                if mode == "date":
+                    items = client.search_by_date(query["date"])
+                elif mode == "album":
+                    items = client.album_assets(query["album"])
+                else:
+                    items = client.smart_search(query["q"])
+                return self.send_json(200, {"mode": mode, "photos": items})
+            if len(rest) == 3 and rest[0] == "assets" and rest[2] == "thumbnail":
+                data, ctype = client.fetch_thumbnail(rest[1])
+                return self.send_bytes(200, ctype, data, {"Cache-Control": "private, max-age=3600"})
+        except immich.ImmichError as e:
+            raise StoreError(e.status, str(e))
+        raise StoreError(404, "not found")
+
+    def add_immich_photos(self, slug, eid, data):
+        """Copy chosen Immich photos into the trip's images/ folder and add
+        them to the entry, after its current photos. Body: {"asset_ids": [...]}."""
+        app = self.app
+        client = app.immich
+        self.require_admin()  # browsing and copying from the owner's Immich library
+        if not client.configured:
+            raise StoreError(404, "Immich is not configured")
+        ids = data.get("asset_ids") if isinstance(data, dict) else None
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
+            raise StoreError(400, "asset_ids must be a non-empty list of Immich asset ids")
+        if len(ids) > photos.MAX_PHOTOS:
+            raise StoreError(400, "at most %d photos at a time" % photos.MAX_PHOTOS)
+        for i in ids:
+            if not immich.UUID_RE.match(i):
+                raise StoreError(400, "%r is not an Immich asset id" % i[:60])
+        ids = list(dict.fromkeys(i.lower() for i in ids))
+        trip = app.store.load(slug)
+        kind, entry, _, _ = find(trip, eid)
+        if kind != "entry":
+            raise StoreError(400, "photos attach to itinerary entries")
+        result = {"entry": eid, "added": 0, "skipped": [], "failed": []}
+        have = {p.get("source_id") for p in entry["photos"] if p.get("source") == "immich"}
+        room = photo_room(entry)
+        todo = []
+        for i in ids:
+            if i in have:
+                result["skipped"].append({"id": i, "reason": "already on this entry"})
+            elif len(todo) >= room:
+                result["skipped"].append({"id": i, "reason": "the entry has its %d photos" % photos.MAX_PHOTOS})
+            else:
+                todo.append(i)
+        if not todo and not have.intersection(ids):
+            raise StoreError(409, "this entry already has %d photos (the most an entry holds); remove some first"
+                             % photos.MAX_PHOTOS)
+        saved, new = [], []
+        try:
+            for n, aid in enumerate(todo):
+                if n and immich.PAUSE:
+                    immich._sleep(immich.PAUSE)
+                try:
+                    info = client.asset_info(aid)
+                    if info.get("type", "IMAGE") != "IMAGE":
+                        raise immich.ImmichError("not a photo (videos are not copied)")
+                    body, ext, variant = client.fetch_asset_bytes(aid, app.config.max_upload,
+                                                                  mime=info.get("originalMimeType"))
+                except immich.ImmichError as e:
+                    result["failed"].append({"id": aid, "message": str(e)})
+                    continue
+                rel = app.store.save_file(slug, "images", "immich-" + aid[:8] + ext, body)
+                saved.append(rel)
+                photo = {"id": new_id("photo"), "file": rel, "caption": immich.caption(info),
+                         "source": "immich", "source_id": aid}
+                point = immich.gps(info)
+                if point:
+                    photo["lat"], photo["lng"] = point
+                new.append(photo)
+
+            def apply(t):
+                _, obj, _, _ = find(t, eid)
+                fit = new[:photo_room(obj)]  # the entry may have gained photos meanwhile
+                obj["photos"].extend(fit)
+                return fit
+            if new:
+                trip, added = self.mutate(slug, apply)
+            else:
+                added = []
+        except BaseException:
+            app.store.remove_files(slug, saved)
+            raise
+        dropped = [p for p in new if p not in added]
+        app.store.remove_files(slug, [p["file"] for p in dropped])
+        for p in dropped:
+            result["skipped"].append({"id": p["source_id"], "reason": "the entry has its %d photos" % photos.MAX_PHOTOS})
+        result["added"] = len(added)
+        if added:
+            self.log(slug, "immich-photos", eid, "photos", None, len(added))
+        self.send_json(200, {"trip": trip if added else app.store.load(slug), "result": result})
+
+    # -- accounts -------------------------------------------------------------
+
+    def claim(self, slug, action):
+        """A trip this principal just made (new, sample, import): an account
+        owns it; the admin-equivalent principals leave it to the first admin."""
+        p = self.principal
+        if p.kind == "user":
+            def own(meta):
+                meta["owner_id"], meta["acl"] = p.id, {}
+            self.app.store.update_meta(slug, own)
+        self.log(slug, action)
+
+    def visible_trips(self):
+        """The trips list, cut to the trips this principal may open, each
+        with its "access" (admin, owner, editor or viewer)."""
+        out = []
+        for t in self.app.store.list_trips():
+            try:
+                role = self.trip_role(t["slug"])
+            except StoreError:
+                role = "admin" if self.principal.is_admin else None
+            if role:
+                t["access"] = role
+                out.append(t)
+        return out
+
+    def update_settings(self, update):
+        """PUT /api/settings. Switching break-glass off needs an admin
+        account that can sign in (else nobody could), and ends every
+        break-glass session."""
+        app = self.app
+        auth_patch = update.get("auth") if isinstance(update, dict) else None
+        if isinstance(auth_patch, dict) and auth_patch.get("break_glass") is False:
+            if not any(u["is_admin"] and not u["disabled"] and (u["pw_hash"] or u.get("oidc_sub"))
+                       for u in app.users.all()):
+                raise StoreError(409, "create an admin account with a password before switching the shared password off")
+        result = app.store.update_settings(update)
+        if not settings.break_glass_on(result):
+            app.sessions.revoke_where(lambda sess: sess["kind"] == "breakglass")
+        return result
+
+    def me_view(self):
+        p = self.principal
+        app = self.app
+        out = {"user": p.describe(), "csrf": p.session["csrf"] if p.session else "1",
+               "accounts": not app.users.is_empty(),
+               "break_glass": {"configured": bool(app.config.password), "enabled": app.break_glass_active()}}
+        out["needs_setup"] = not out["accounts"] and p.kind in ("open", "breakglass")
+        out["sign_in_method"] = (p.session or {}).get("method")
+        if p.kind == "user":
+            out["user"]["has_totp"] = bool(p.user.get("totp_secret"))
+            out["user"]["oidc_linked"] = bool(p.user.get("oidc_sub"))
+            out["user"]["email"] = p.user.get("email") or ""
+        out["oidc"] = app.oidc.enabled
+        return out
+
+    def me_api(self, method, rest):
+        """GET /api/me: who this is, and the CSRF token for writes.
+        PATCH /api/me {display_name}. POST /api/me/password {current, new}:
+        every session of the account ends, and this browser gets a new one."""
+        p = self.principal
+        app = self.app
+        if not rest:
+            if method == "GET":
+                return self.send_json(200, self.me_view())
+            if method == "PATCH":
+                if p.kind != "user":
+                    raise StoreError(400, "only an account has a display name")
+                data = self.read_json()
+                if not isinstance(data, dict) or set(data) - {"display_name"}:
+                    raise StoreError(400, "only display_name can be changed here")
+                name = auth.check_display_name(data.get("display_name"))
+
+                def apply(u, _):
+                    u["display_name"] = name
+                self.principal = Principal("user", app.users.update(p.id, apply), p.session)
+                return self.send_json(200, self.me_view())
+            raise StoreError(405, "method not allowed")
+        if rest == ["password"] and method == "POST":
+            if p.kind != "user":
+                raise StoreError(400, "only an account has a password to change")
+            data = self.read_json()
+            if not isinstance(data, dict):
+                raise StoreError(400, "expected a JSON object")
+            keys = ["user:" + p.user["username"]]
+            wait = app.throttle.wait(keys)
+            if wait:
+                raise StoreError(429, "too many wrong passwords; try again in %d seconds" % wait)
+            current, new = data.get("current"), data.get("new")
+            auth.check_new_password(new)
+            if not auth.verify_password(current if isinstance(current, str) else "", p.user["pw_hash"] or auth.dummy_hash()) \
+                    or not p.user["pw_hash"]:
+                app.throttle.fail(keys)
+                raise StoreError(403, "the current password is not right")
+            app.users.set_password_hash(p.id, auth.hash_password(new))
+            app.sessions.revoke_user(p.id)
+            token, sess = app.sessions.create(p.id, "user", (p.session or {}).get("method"))
+            self.principal = Principal("user", app.users.get(p.id), sess)
+            return self.send_json(200, self.me_view(), {"Set-Cookie": self.session_cookie(token)})
+        raise StoreError(404, "not found")
+
+    def users_api(self, method, rest):
+        """Accounts. GET /api/users/directory (anyone signed in: the people a
+        trip can be shared with). Everything else is for admins:
+        GET /api/users, POST /api/users {username, display_name?, is_admin?}
+        (201 with a one-time setup token), PATCH /api/users/<id>
+        {display_name?, is_admin?, disabled?}, POST /api/users/<id>/reset
+        (a new one-time token). There is no sign-up route."""
+        app = self.app
+        if rest == ["directory"]:
+            if method != "GET":
+                raise StoreError(405, "method not allowed")
+            return self.send_json(200, {"users": [auth.directory_entry(u) for u in app.users.all()
+                                                  if not u["disabled"]]})
+        self.require_admin()
+        if not rest:
+            if method == "GET":
+                return self.send_json(200, {"users": [auth.public_user(u) for u in app.users.all()]})
+            if method == "POST":
+                if app.users.is_empty():
+                    # The first account is always an admin, made at /setup.
+                    raise StoreError(409, "create the first admin account at /setup first")
+                data = self.read_json()
+                if not isinstance(data, dict) or set(data) - {"username", "display_name", "is_admin", "email"}:
+                    raise StoreError(400, "send username, and optionally display_name, email and is_admin")
+                if not isinstance(data.get("is_admin", False), bool):
+                    raise StoreError(400, "is_admin must be true or false")
+                user = app.users.create(data.get("username"), data.get("display_name"), data.get("is_admin", False),
+                                        email=data.get("email") or "")
+                token, expires = app.users.issue_token(user["id"], "setup")
+                return self.send_json(201, {"user": auth.public_user(user), "token": token, "expires_at": expires})
+            raise StoreError(405, "method not allowed")
+        uid = rest[0]
+        if len(rest) == 1:
+            if method != "PATCH":
+                raise StoreError(405, "method not allowed")
+            data = self.read_json()
+            if not isinstance(data, dict) or not data or set(data) - {"display_name", "is_admin", "disabled", "email"}:
+                raise StoreError(400, "send display_name, email, is_admin and/or disabled")
+            if "email" in data and data["email"] is not None and not isinstance(data["email"], str):
+                raise StoreError(400, "email must be a string (empty to clear)")
+            for k in ("is_admin", "disabled"):
+                if k in data and not isinstance(data[k], bool):
+                    raise StoreError(400, "%s must be true or false" % k)
+            name = auth.check_display_name(data["display_name"]) if "display_name" in data else None
+
+            def apply(u, users):
+                if name is not None:
+                    u["display_name"] = name
+                for k in ("is_admin", "disabled"):
+                    if k in data:
+                        u[k] = data[k]
+                if "email" in data:
+                    app.users.set_email(u, users, data["email"])
+                if not any(x["is_admin"] and not x["disabled"] for x in users):
+                    raise StoreError(409, "at least one admin account must stay enabled")
+            user = app.users.update(uid, apply)
+            if user["disabled"]:
+                app.sessions.revoke_user(uid)
+                app.pending_2fa.drop_user(uid)
+            return self.send_json(200, {"user": auth.public_user(user)})
+        if rest[1:] == ["totp-reset"]:
+            # Recovery: the account's authenticator is lost. Its 2FA is removed
+            # and its sessions end; its next password sign-in enrolls anew.
+            if method != "POST":
+                raise StoreError(405, "method not allowed")
+            self.drain_body()
+            user = app.users.clear_totp(uid)
+            app.sessions.revoke_user(uid)
+            app.pending_2fa.drop_user(uid)
+            self.log_message("2fa reset for account %s by %s", uid, self.principal.id)
+            return self.send_json(200, {"user": auth.public_user(user)})
+        if rest[1:] == ["oidc-unlink"]:
+            # A wrong link: the next OIDC sign-in matches (or creates) again.
+            if method != "POST":
+                raise StoreError(405, "method not allowed")
+            self.drain_body()
+
+            def unlink(u, _):
+                u.pop("oidc_sub", None)
+                u.pop("oidc_issuer", None)
+            user = app.users.update(uid, unlink)
+            app.sessions.revoke_where(lambda sess: sess["user_id"] == uid and sess.get("method") == "oidc")
+            self.log_message("oidc link removed from account %s by %s", uid, self.principal.id)
+            return self.send_json(200, {"user": auth.public_user(user)})
+        if rest[1:] == ["reset"]:
+            if method != "POST":
+                raise StoreError(405, "method not allowed")
+            self.drain_body()
+            user = app.users.get(uid)
+            if not user:
+                raise StoreError(404, "no such user")
+            if user["disabled"]:
+                raise StoreError(409, "enable the account before issuing a reset code")
+            token, expires = app.users.issue_token(uid, "reset")
+            return self.send_json(200, {"user": auth.public_user(user), "token": token, "expires_at": expires})
+        raise StoreError(404, "not found")
+
+    def access_view(self, slug, role):
+        users = {u["id"]: u for u in self.app.users.all()}
+        meta, _ = self.app.store.load_meta(slug)
+        owner_id = meta["owner_id"] or self.app.users.first_admin_id()
+        who = lambda uid: auth.directory_entry(users[uid]) if uid in users else {  # noqa: E731
+            "id": uid, "username": None, "display_name": "(unknown account)"}
+        return {"role": role, "me": self.principal.id,
+                "owner": who(owner_id) if owner_id else None,
+                "acl": [dict(who(uid), role=r, disabled=bool(users.get(uid, {}).get("disabled")))
+                        for uid, r in sorted(meta["acl"].items(),
+                                             key=lambda kv: users.get(kv[0], {}).get("display_name", "").lower())],
+                "can_share": role in ("owner", "admin")}
+
+    def trip_access_api(self, method, slug, rest, role):
+        """Sharing. GET /api/trips/<slug>/access (anyone with access);
+        PUT .../access {user_id, role: "editor" | "viewer" | null} and
+        POST .../transfer {user_id} (owner or admin); POST .../leave (an
+        editor or viewer drops their own access; never the trip);
+        GET .../activity (the newest activity.jsonl lines)."""
+        app = self.app
+        store = app.store
+        if rest == ["activity"] and method == "GET":
+            return self.send_json(200, {"activity": store.read_activity(slug)})
+        if rest == ["access"]:
+            if method == "GET":
+                return self.send_json(200, self.access_view(slug, role))
+            if method != "PUT":
+                raise StoreError(405, "method not allowed")
+            data = self.read_json()
+            uid = data.get("user_id") if isinstance(data, dict) else None
+            new = data.get("role") if isinstance(data, dict) else None
+            if not isinstance(uid, str) or new not in auth.SHARE_ROLES + (None,):
+                raise StoreError(400, "send user_id and role: editor, viewer or null (remove)")
+            user = app.users.get(uid)
+            if new and (not user or user["disabled"]):
+                raise StoreError(400, "no enabled account with that id")
+
+            def share(meta):
+                if uid == meta["owner_id"]:
+                    raise StoreError(400, "the owner always has full access")
+                old = meta["acl"].get(uid)
+                if new:
+                    meta["acl"][uid] = new
+                else:
+                    meta["acl"].pop(uid, None)
+                return old
+            _, old = store.update_meta(slug, share)
+            self.log(slug, "share", uid, "role", old, new)
+            return self.send_json(200, self.access_view(slug, role))
+        if rest == ["transfer"] and method == "POST":
+            data = self.read_json()
+            uid = data.get("user_id") if isinstance(data, dict) else None
+            user = app.users.get(uid) if isinstance(uid, str) else None
+            if not user or user["disabled"]:
+                raise StoreError(400, "send the user_id of an enabled account")
+
+            def transfer(meta):
+                old = meta["owner_id"]
+                if uid == old:
+                    raise StoreError(400, "that account already owns this trip")
+                meta["acl"].pop(uid, None)
+                meta["owner_id"] = uid
+                if old:
+                    meta["acl"][old] = "editor"  # the previous owner keeps editing
+                return old
+            _, old = store.update_meta(slug, transfer)
+            self.log(slug, "transfer", uid, "owner_id", old, uid)
+            new_role = self.trip_role(slug)
+            return self.send_json(200, self.access_view(slug, new_role))
+        if rest == ["leave"] and method == "POST":
+            self.drain_body()
+            me = self.principal.id
+
+            def leave(meta):
+                if me not in meta["acl"]:
+                    raise StoreError(400, "only someone the trip is shared with can leave it "
+                                          "(an owner transfers or deletes it instead)")
+                meta["acl"].pop(me)
+            store.update_meta(slug, leave)
+            self.log(slug, "leave", me)
+            return self.send_json(200, {"left": slug})
+        if rest in (["access"], ["transfer"], ["leave"], ["activity"]):
+            raise StoreError(405, "method not allowed")
+        raise StoreError(404, "not found")
+
+    # -- background jobs ------------------------------------------------------
+
+    def jobs_api(self, method, rest):
+        """GET /api/jobs: every job's schedule, switch and last result.
+        PATCH /api/jobs/<name>: {enabled, time_of_day | interval_minutes}.
+        POST /api/jobs/<name>/run: start it now (202), 409 while running."""
+        sched = self.app.scheduler
+        if not rest:
+            if method != "GET":
+                raise StoreError(405, "method not allowed")
+            return self.send_json(200, sched.states())
+        name = rest[0]
+        if name not in sched.by_name:
+            raise StoreError(404, "no job named %r" % name)
+        if len(rest) == 1:
+            if method == "GET":
+                return self.send_json(200, sched.job_state(name))
+            if method == "PATCH":
+                patch = self.read_json()
+                self.app.store.update_settings_section(
+                    "scheduler", lambda ns: scheduler.apply_patch(ns, name, patch, sched.jobs))
+                return self.send_json(200, sched.job_state(name))
+            raise StoreError(405, "method not allowed")
+        if rest[1:] == ["run"]:
+            if method != "POST":
+                raise StoreError(405, "method not allowed")
+            self.drain_body()
+            if not sched.start_job(name, trigger="manual"):
+                raise StoreError(409, "%s is already running" % name)
+            return self.send_json(202, sched.job_state(name))
+        raise StoreError(404, "not found")
+
+
+# Routes under /api/trips/<slug> that need more than "viewer" to read or
+# "editor" to write. Anything not listed falls in the safe default.
+OWNER_ROUTES = {("DELETE", ""), ("PUT", "access"), ("POST", "transfer"),
+                ("GET", "share-link"), ("POST", "share-link"), ("DELETE", "share-link")}
+
+
+def trip_role_for(app, p, slug, log=None):
+    """Principal p's role on a trip: "admin", "owner", "editor", "viewer"
+    or None. 404 when there is no such trip (for everyone)."""
+    store = app.store
+    if not os.path.isfile(os.path.join(store.trip_dir(slug), "trip.json")):
+        raise StoreError(404, "no such trip")
+    if p.is_admin:
+        return "admin"
+    try:
+        meta, _ = store.load_meta(slug)
+    except StoreError as e:
+        # Fail closed: an unreadable meta.json gives no one but admins
+        # access (and does not reveal the trip to anyone else).
+        if log:
+            log("trip %s: %s", slug, e.message)
+        return None
+    owner = meta["owner_id"] or app.users.first_admin_id()
+    if owner == p.id:
+        return "owner"
+    return meta["acl"].get(p.id)
+
+
+def trip_route_minimum(method, rest):
+    """The least role a trip route needs: owner for deleting, sharing and
+    transferring; viewer for reads, for leaving (checked inside) and for
+    the presence heartbeat; editor for every other write."""
+    key = (method, rest[0] if rest else "")
+    if key in OWNER_ROUTES:
+        return "owner"
+    if method == "GET" or key in (("POST", "leave"), ("POST", "presence")):
+        return "viewer"
+    return "editor"
+
+
+def save_base(data):
+    """Pop the U3 save fields off a PATCH body: base_version (the record's
+    version when the form was opened; absent = an unchecked save, as before)
+    and base (the saver's copy of the fields as loaded)."""
+    if not isinstance(data, dict):
+        raise StoreError(400, "expected a JSON object")
+    bv = data.pop("base_version", None)
+    base = data.pop("base", None)
+    if bv is not None and (not isinstance(bv, int) or isinstance(bv, bool) or bv < 0):
+        raise StoreError(400, "base_version must be a whole number")
+    if base is not None and not isinstance(base, dict):
+        raise StoreError(400, "base must be an object of field values")
+    return bv, base
+
+
+def query_version(query):
+    """?base_version=N on a DELETE (absent: unchecked)."""
+    raw = query.get("base_version")
+    if raw is None:
+        return None
+    if not raw.isdigit():
+        raise StoreError(400, "base_version must be a whole number")
+    return int(raw)
+
+
+def snapshot(obj, data):
+    """The current values of the fields an update names (for activity.jsonl)."""
+    return {k: json.loads(json.dumps(obj.get(k))) for k in (data if isinstance(data, dict) else {}) if k in obj}
+
+
+def changed(before, obj):
+    """{field: (old, new)} for the fields that really changed."""
+    out = {}
+    for k, old in before.items():
+        new = obj.get(k)
+        if new != old:
+            out[k] = (old, json.loads(json.dumps(new)))
+    return out
+
+
+def static_manifest():
+    """(version, files): a short digest of the static files' names and
+    contents, and their paths relative to STATIC_DIR (sorted) minus SW_SKIP."""
+    h = hashlib.sha256(__version__.encode())
+    files = []
+    for root, dirs, names in os.walk(STATIC_DIR):
+        dirs.sort()
+        for name in sorted(names):
+            full = os.path.join(root, name)
+            rel = os.path.relpath(full, STATIC_DIR).replace(os.sep, "/")
+            with open(full, "rb") as f:
+                h.update(rel.encode() + b"\0" + f.read() + b"\0")
+            if not SW_SKIP.search(rel):
+                files.append(rel)
+    return "wl-" + h.hexdigest()[:16], files
+
+
+def photo_room(entry):
+    """How many more photos an entry may take: entries hold at most
+    photos.MAX_PHOTOS (the fetch cap) through fetches and Immich copies."""
+    return max(0, photos.MAX_PHOTOS - len(entry.get("photos") or []))
+
+
+def sync_trip_photos(app, slug):
+    """The trip-wide photo sync: fetch for every entry with coordinates and
+    no photos, one at a time (days in order, then Ideas), pausing between
+    entries. The caller holds app.fetch_lock. Returns (summary, results)."""
+    trip = app.store.load(slug)
+    results, fetched_any = [], False
+    for entries in [day["entries"] for day in trip["days"]] + [trip[IDEAS]]:
+        for entry in entries:
+            if not has_coords(entry):
+                results.append(entry_result(entry, "skipped", message="no map location"))
+            elif entry["photos"]:
+                results.append(entry_result(entry, "skipped", message="already has photos"))
+            else:
+                if fetched_any and SYNC_PAUSE:
+                    time.sleep(SYNC_PAUSE)  # be gentle with the photo source
+                fetched_any = True
+                results.append(fetch_into_entry(app, slug, entry, only_if_empty=True))
+    count = lambda st: sum(1 for r in results if r["status"] == st)  # noqa: E731
+    summary = {"entries": len(results), "fetched": count("fetched"), "skipped": count("skipped"),
+               "none": count("none"), "failed": count("error"),
+               "source": photos.source_name(app.config.google_key)}
+    return summary, results
+
+
+# -- scheduled jobs (see scheduler.py) ------------------------------------------
+
+FETCH_LOCK_WAIT = 600  # seconds the nightly sync waits for a user's fetch to finish
+
+
+def fx_refresh_job(app):
+    try:
+        table = app.fx.refresh()
+    except fx.FxError as e:
+        raise JobFailed("exchange rates could not be updated: %s" % e)
+    return "ECB rates for %s (%d currencies)" % (table["date"], len(table["rates"]))
+
+
+def flight_watch_job(app):
+    """Keep tracked flights' status current: sync from trips, then look
+    up whatever the adaptive cadence says is due. Inert without a
+    FlightAware key — it reports so and touches nothing."""
+    fstore = flights.FlightStore(app.store.root)
+    if not app.config.flightaware_key:
+        return "Not configured: set WANDERLOST_FLIGHTAWARE_KEY to enable live flight status."
+    now = scheduler.now_local()
+    stamp = now.replace(microsecond=0).isoformat()
+    status, msg = flights.watch(
+        fstore, flights.FlightAwareProvider(app.config.flightaware_key), now,
+        sync=lambda: flights.sync_from_trips(app.store, fstore, now=stamp))
+    return msg
+
+
+def photo_sync_job(app):
+    """Every trip's photo sync, trip by trip. The fetch lock is taken per
+    trip, so someone fetching by hand waits at most one trip's sync."""
+    totals = {"trips": 0, "fetched": 0, "none": 0, "failed": 0}
+    problems = []
+    for t in app.store.list_trips():
+        if t.get("error"):
+            problems.append("%s: %s" % (t["slug"], t["error"]))
+            continue
+        if not app.fetch_lock.acquire(timeout=FETCH_LOCK_WAIT):
+            problems.append("%s: skipped, a photo fetch was running" % t["slug"])
+            continue
+        try:
+            summary, _ = sync_trip_photos(app, t["slug"])
+            if summary["fetched"]:
+                app.store.append_activity(t["slug"], "_job", "fetch-photos", None, "photos", None, summary["fetched"])
+        except StoreError as e:  # the trip vanished or broke mid-run
+            problems.append("%s: %s" % (t["slug"], e.message))
+            continue
+        finally:
+            app.fetch_lock.release()
+        totals["trips"] += 1
+        for k in ("fetched", "none", "failed"):
+            totals[k] += summary[k]
+    msg = "%d trip%s checked: photos added to %d entr%s, %d found nothing, %d failed" % (
+        totals["trips"], "" if totals["trips"] == 1 else "s", totals["fetched"],
+        "y" if totals["fetched"] == 1 else "ies", totals["none"], totals["failed"])
+    if problems:
+        msg += "; " + "; ".join(problems)
+    return ("partial" if problems or totals["failed"] else "ok"), msg
+
+
+class JobFailed(Exception):
+    """A job failure whose message is meant for the Jobs panel."""
+
+
+def make_jobs(app):
+    return [
+        scheduler.Job("fx-refresh", "Exchange rates",
+                      "Refresh the ECB reference rates used by the budget.",
+                      lambda: fx_refresh_job(app), time_of_day="06:00"),
+        scheduler.Job("photo-sync", "Photo sync",
+                      "Fetch photos for every entry, in every trip, that has a location and no photos yet.",
+                      lambda: photo_sync_job(app), time_of_day="03:00"),
+        scheduler.Job("flight-watch", "Flight watch",
+                      "Keep tracked flights' live status current (FlightAware; inert without a key).",
+                      lambda: flight_watch_job(app), interval_minutes=5),
+    ]
+
+
+def query_point(query, required):
+    """(lat, lng) from query values, or None when both are absent and not
+    required. Raises a 400 for a half-given or out-of-range point."""
+    raw_lat, raw_lng = query.get("lat"), query.get("lng")
+    if raw_lat in (None, "") and raw_lng in (None, ""):
+        if required:
+            raise StoreError(400, "lat and lng are required")
+        return None
+    try:
+        lat, lng = float(raw_lat), float(raw_lng)
+    except (TypeError, ValueError):
+        raise StoreError(400, "lat and lng must be numbers")
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+        raise StoreError(400, "lat and lng are out of range")
+    return lat, lng
+
+
+def has_coords(entry):
+    return entry.get("lat") is not None and entry.get("lng") is not None
+
+
+def place_name(entry):
+    name = entry.get("place_name")
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    return (entry.get("title") or "").strip()
+
+
+def entry_result(entry, status, fetched=0, source="", message=""):
+    r = {"entry": entry["id"], "title": entry.get("title", ""), "status": status, "fetched": fetched}
+    if source:
+        r["source"] = source
+    if message:
+        r["message"] = message
+    return r
+
+
+def fetch_into_entry(app, slug, entry, only_if_empty):
+    """Fetch photos for one entry and store them. Never raises for a source
+    problem: the result says fetched / none / error / skipped, and on anything
+    but "fetched" the entry is left exactly as it was.
+
+    New photos replace the entry's previously fetched ones, at the place the
+    first of those stood (or at the end); uploaded photos keep their order."""
+    store = app.store
+    source = photos.source_name(app.config.google_key)
+    try:
+        found = photos.find_photos(place_name(entry), entry["lat"], entry["lng"], app.config.google_key)
+    except photos.FetchError as e:
+        return entry_result(entry, "error", source=source, message=str(e))
+    except Exception as e:  # an answer shaped unlike the documented API
+        sys.stderr.write("photo fetch for %s failed: %r\n" % (entry["id"], e))
+        return entry_result(entry, "error", source=source, message="the photo source sent an unexpected answer")
+    if not found:
+        return entry_result(entry, "none", source=source, message="no photos found for this place")
+
+    saved = []
+    try:
+        new = []
+        for f in found:
+            rel = store.save_file(slug, "images", f["name"] + f["ext"], f["data"])
+            saved.append(rel)
+            new.append({"id": new_id("photo"), "file": rel, "caption": f["caption"],
+                        "source": f["source"], "source_url": f["source_url"]})
+
+        def apply(trip):
+            _, obj, _, _ = find(trip, entry["id"])
+            current = obj["photos"]
+            if only_if_empty and current:
+                return None
+            old = [p for p in current if p.get("source") in FETCHED_SOURCES]
+            keep = [p for p in current if p.get("source") not in FETCHED_SOURCES]
+            at = len(keep)
+            for i, p in enumerate(current):
+                if p.get("source") in FETCHED_SOURCES:
+                    at = sum(1 for q in current[:i] if q.get("source") not in FETCHED_SOURCES)
+                    break
+            obj["photos"] = keep[:at] + new + keep[at:]
+            return [p["file"] for p in old if p.get("file")]
+        _, removed = store.mutate(slug, apply)
+    except BaseException as e:
+        store.remove_files(slug, saved)
+        if isinstance(e, StoreError):
+            return entry_result(entry, "error", source=source, message=e.message)
+        raise
+    if removed is None:
+        store.remove_files(slug, saved)
+        return entry_result(entry, "skipped", message="gained photos while fetching")
+    store.remove_files(slug, removed)
+    return entry_result(entry, "fetched", fetched=len(new), source=source)
+
+
+def peer_closed(sock):
+    """Has the client closed its end? A readable socket with nothing to read
+    is end-of-file. (An event-stream client sends nothing after its request,
+    so a readable socket with data is left alone.)"""
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+        return bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
+    except (OSError, ValueError):
+        return True
+
+
+class ChunkedWriter:
+    """A write-only stream that sends what it is given as HTTP/1.1 chunks
+    (buffered to CHUNK bytes). Not seekable: zipfile writes data descriptors."""
+    CHUNK = 256 * 1024
+
+    def __init__(self, wfile):
+        self.wfile = wfile
+        self.buf = bytearray()
+
+    def write(self, data):
+        self.buf += data
+        if len(self.buf) >= self.CHUNK:
+            self._send()
+        return len(data)
+
+    def flush(self):
+        pass  # zipfile flushes after every member; chunks go out at CHUNK size
+
+    def _send(self):
+        if self.buf:
+            self.wfile.write(b"%x\r\n" % len(self.buf) + bytes(self.buf) + b"\r\n")
+            self.buf.clear()
+
+    def finish(self):
+        self._send()
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+
+
+class WanderlostServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def server_close(self):
+        self.app.scheduler.stop()
+        self.app.live.close()  # ends every open event stream
+        super().server_close()
+
+
+def make_server(config=None):
+    """The HTTP server, with its scheduler started (unless
+    WANDERLOST_SCHEDULER=off): the app keeps itself current while it runs."""
+    config = config or Config()
+    app = App(config)
+    handler = type("BoundHandler", (Handler,), {"app": app})
+    httpd = WanderlostServer((config.host, config.port), handler, bind_and_activate=False)
+    httpd.app = app
+    try:
+        httpd.server_bind()
+        httpd.server_activate()
+    except BaseException:
+        httpd.socket.close()
+        raise
+    if config.scheduler_on:
+        app.scheduler.start()
+    return httpd
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    config = Config()
+    if "-h" in argv or "--help" in argv:
+        print(__doc__.strip().replace("Wanderlost HTTP server", "python3 -m wanderlost [--sample [--serve]]\n\nWanderlost HTTP server", 1))
+        return 0
+    if "--sample" in argv:
+        from .sample import seed_sample
+        trip = seed_sample(Store(config.data_dir))
+        if trip:
+            print("Created sample trip %r in %s" % (trip["slug"], os.path.abspath(config.data_dir)))
+        else:
+            print("Sample trip not added: %s already has trips" % os.path.abspath(config.data_dir))
+        if "--serve" not in argv:
+            return 0
+    try:
+        httpd = make_server(config)
+    except OSError as e:
+        print("Wanderlost could not start: %s\n(data dir: %s, port: %s)" % (
+            e, os.path.abspath(config.data_dir), config.port), file=sys.stderr)
+        return 1
+    host, port = httpd.server_address[:2]
+    print("Wanderlost %s serving http://%s:%d/  data: %s  password: %s  jobs: %s  immich: %s  oidc: %s" % (
+        __version__, host, port, httpd.app.store.root,
+        "on" if config.password else "off", "on" if config.scheduler_on else "off",
+        "on" if httpd.app.immich.configured else "off",
+        "on (password sign-in local only)" if config.oidc.enabled else "off"), flush=True)
+    if config.oidc.secret and config.oidc.problem:
+        print("WARNING: OIDC sign-in is OFF: %s" % config.oidc.problem, file=sys.stderr, flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+    return 0

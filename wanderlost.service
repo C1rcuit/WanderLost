@@ -1,0 +1,34 @@
+# Wanderlost as a systemd *user* service. See README "Run as a service".
+#
+# Install (as the user who owns the data):
+#   mkdir -p ~/.config/systemd/user
+#   cp wanderlost.service ~/.config/systemd/user/
+#   # edit WorkingDirectory and DATA_DIR below if your paths differ
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now wanderlost
+#   loginctl enable-linger "$USER"   # keep it running when you are not logged in
+#
+# %h is your home directory. Secrets (WANDERLOST_PASSWORD,
+# WANDERLOST_IMMICH_API_KEY, ...) belong in the optional EnvironmentFile
+# (chmod 600), not in this file.
+
+[Unit]
+Description=Wanderlost trip planner
+Documentation=file://%h/wanderlost/README.md
+
+[Service]
+Type=simple
+# EDIT: the folder that holds the wanderlost/ package (this repository).
+WorkingDirectory=%h/wanderlost
+# EDIT: where your trips live.
+Environment=DATA_DIR=%h/wanderlost-data
+Environment=PORT=8420
+Environment=PYTHONUNBUFFERED=1
+# Optional KEY=value lines, one per line; a missing file is fine.
+EnvironmentFile=-%h/.config/wanderlost/env
+ExecStart=/usr/bin/python3 -m wanderlost
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

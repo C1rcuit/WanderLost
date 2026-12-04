@@ -1,0 +1,32 @@
+# Start with:  mkdir -p data && docker compose up -d --build
+# Then open:   http://<this-machine>:8420/
+services:
+  wanderlost:
+    build: .
+    image: wanderlost:local
+    restart: unless-stopped
+    ports:
+      - "${WANDERLOST_PORT:-8420}:8420"
+    environment:
+      DATA_DIR: /data
+      PORT: "8420"
+      # Optional access password; leave empty for none (home LAN use).
+      WANDERLOST_PASSWORD: "${WANDERLOST_PASSWORD:-}"
+      MAX_UPLOAD_MB: "${MAX_UPLOAD_MB:-25}"
+      MAX_IMPORT_MB: "${MAX_IMPORT_MB:-2048}"
+      # Optional: fetch entry photos from Google Places instead of Wikimedia.
+      WANDERLOST_GOOGLE_MAPS_KEY: "${WANDERLOST_GOOGLE_MAPS_KEY:-}"
+      # Optional: add photos from your own Immich server (both must be set),
+      # e.g. WANDERLOST_IMMICH_URL=http://immich.example.local:2283/api in .env.
+      WANDERLOST_IMMICH_URL: "${WANDERLOST_IMMICH_URL:-}"
+      WANDERLOST_IMMICH_API_KEY: "${WANDERLOST_IMMICH_API_KEY:-}"
+      # Optional: a URL or email for this instance, sent in the User-Agent to
+      # Wikimedia, Nominatim and the ECB, e.g. https://example.com/wanderlost.
+      WANDERLOST_CONTACT: "${WANDERLOST_CONTACT:-}"
+      # The background jobs (rates at 06:00, photos at 03:00) use this zone.
+      TZ: "${TZ:-UTC}"
+    # Run as the owner of ./data so files stay editable on the host.
+    # Most single-user Linux machines use 1000:1000; check with `id -u` / `id -g`.
+    user: "${WANDERLOST_UID:-1000}:${WANDERLOST_GID:-1000}"
+    volumes:
+      - ./data:/data

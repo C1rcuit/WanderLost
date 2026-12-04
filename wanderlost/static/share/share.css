@@ -1,0 +1,64 @@
+/* The shared trip page (/s/<token>). Standalone: the app's stylesheet is
+ * not loaded here. Light by default, dark when the reader's system is. */
+:root { --bg: #f6f7f9; --card: #fff; --ink: #1d232b; --muted: #5d6874; --line: #dde2e8; --accent: #2563b8; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #14181d; --card: #1d232b; --ink: #e6e9ed; --muted: #9aa5b1; --line: #2e3640; --accent: #7aa7e8; }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body.sv { margin: 0; background: var(--bg); color: var(--ink);
+  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+.sv-hero { position: relative; min-height: 180px; display: flex; align-items: flex-end;
+  background: linear-gradient(135deg, var(--accent), #1b3f73); color: #fff; overflow: hidden; }
+.sv-hero.has-cover { min-height: 280px; }
+.sv-cover { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.sv-hero.has-cover::after { content: ""; position: absolute; inset: 0;
+  background: linear-gradient(to top, rgba(0, 0, 0, .65), rgba(0, 0, 0, 0) 65%); }
+.sv-hero-text { position: relative; z-index: 1; width: 100%; max-width: 920px; margin: 0 auto; padding: 24px 20px; }
+.sv-hero h1 { margin: 0 0 4px; font-size: 2rem; line-height: 1.2; overflow-wrap: anywhere; }
+.sv-dates, .sv-summary { margin: 2px 0; opacity: .95; }
+.sv-main { max-width: 920px; margin: 0 auto; padding: 16px 20px 32px; }
+.sv-banner { margin: 0 0 16px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--card); color: var(--muted); font-size: .9rem; }
+.sv-block { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; margin: 0 0 16px; }
+.sv-block h2 { margin: 0 0 12px; font-size: 1.25rem; }
+.sv-map { height: 420px; border-radius: 8px; overflow: hidden; }
+.sv-day + .sv-day { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
+.sv-day h3 { margin: 0 0 6px; font-size: 1.05rem; display: flex; align-items: center; gap: 8px; }
+.sv-swatch { display: inline-block; width: 12px; height: 12px; border-radius: 50%; background: var(--muted); flex: none; }
+.sv-entries { list-style: none; margin: 8px 0 0; padding: 0; }
+.sv-entry { padding: 10px 0; border-top: 1px dashed var(--line); }
+.sv-entry:first-child { border-top: 0; }
+.sv-entry-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; }
+.sv-entry h4 { margin: 0; font-size: 1rem; overflow-wrap: anywhere; }
+.sv-num { display: inline-grid; place-items: center; min-width: 22px; height: 22px; padding: 0 5px; border-radius: 11px;
+  background: var(--accent); color: #fff; font-size: .75rem; font-weight: 600; }
+.sv-time { font-variant-numeric: tabular-nums; color: var(--muted); }
+.sv-cat { font-size: .78rem; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--line); color: var(--muted); }
+.sv-where, .sv-travel, .sv-muted { color: var(--muted); }
+.sv-where, .sv-travel, .sv-notes, .sv-desc { margin: 4px 0 0; overflow-wrap: anywhere; }
+.sv-notes, .sv-desc { white-space: pre-line; }
+.sv-desc { font-size: .92rem; color: var(--muted); }
+.sv-photos { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.sv-photos img { width: 160px; height: 110px; object-fit: cover; border-radius: 6px; background: var(--line); }
+.sv-list, .sv-check, .sv-cats { list-style: none; margin: 0; padding: 0; }
+.sv-list li { padding: 8px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.sv-list li:first-child { border-top: 0; }
+.sv-check li { padding: 3px 0; }
+.sv-check .sv-done { color: var(--muted); text-decoration: line-through; }
+.sv-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.sv-budget + .sv-budget { margin-top: 12px; }
+.sv-budget p { margin: 0 0 6px; }
+.sv-cats li { display: flex; justify-content: space-between; gap: 12px; padding: 2px 0; border-top: 1px dotted var(--line); }
+.sv-cats span { font-variant-numeric: tabular-nums; }
+.sv-foot { text-align: center; color: var(--muted); font-size: .85rem; padding: 0 0 24px; }
+.sv-gone { padding-top: 15vh; text-align: center; }
+.sv-pin-wrap { background: none; border: 0; }
+.sv-pin { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; border: 2px solid #fff;
+  background: #2f6fb0; color: #fff; font: 600 12px/1 system-ui, sans-serif; box-shadow: 0 1px 4px rgba(0, 0, 0, .4); }
+.leaflet-popup-content .sv-muted { font-size: .85rem; }
+@media (max-width: 600px) {
+  .sv-hero h1 { font-size: 1.5rem; }
+  .sv-map { height: 320px; }
+  .sv-photos img { width: calc(50% - 3px); }
+}

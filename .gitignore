@@ -1,0 +1,10 @@
+# Local data never belongs in the repository.
+/data/
+/wanderlost-data/
+*.bak
+.env
+
+__pycache__/
+*.pyc
+.venv/
+venv/
