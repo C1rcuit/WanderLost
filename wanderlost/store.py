@@ -7,7 +7,7 @@ All user data lives under DATA_DIR (see README "Data directory format"):
     DATA_DIR/trips/<trip-slug>/attachments/   uploaded documents
     DATA_DIR/trips/<trip-slug>/meta.json      owner, sharing (ACL) and deletion record
     DATA_DIR/trips/<trip-slug>/activity.jsonl append-only log of content edits
-    DATA_DIR/.trash/                          deleted trips (moved, never erased)
+    DATA_DIR/.trash/                          deleted trips (see trash.py; erased after 30 days)
     DATA_DIR/settings.json                    app settings (see settings.py)
     DATA_DIR/users.json                       accounts (see auth.py)
 
@@ -1134,9 +1134,12 @@ class Store:
 
     def delete_trip(self, slug, by=None):
         """Soft delete: record deleted_at / deleted_by in meta.json, then
-        move the folder to .trash (never erased). Restoring is moving the
-        folder back into trips/; a trip found there is live, whatever its
-        meta says (deleted_at is cleared on its next meta write)."""
+        move the folder to .trash with a trash record (.trashinfo.json:
+        deletion time, who, and the origin trips/<slug>). The trash keeps it
+        for trash.RETENTION_DAYS, then the daily trash-purge job erases it;
+        Settings -> Trash restores it. A trip found in trips/ is live,
+        whatever its meta says (deleted_at is cleared on its next meta write)."""
+        from . import trash as _trash  # (trash.py imports this module)
         with self.lock, self.trip_lock(slug):
             d = self.trip_dir(slug)
             if not os.path.isdir(d):
@@ -1147,12 +1150,28 @@ class Store:
                 meta = default_meta()
             if meta["owner_id"] is None:
                 meta["owner_id"] = self.default_owner()
-            meta["deleted_at"], meta["deleted_by"] = now_iso(), by
+            trash = _trash._trash_checked(self, create=True)  # refuses a linked .trash
+            when = now_iso()
+            meta["deleted_at"], meta["deleted_by"] = when, by
             self.save_meta(slug, meta)
-            trash = os.path.join(self.root, ".trash")
-            os.makedirs(trash, exist_ok=True)
-            stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-            os.replace(d, os.path.join(trash, "%s-%s-%s" % (slug, stamp, secrets.token_hex(2))))
+            try:
+                with open(os.path.join(d, "trip.json"), encoding="utf-8") as f:
+                    name = json.load(f).get("name")
+            except (OSError, ValueError, UnicodeDecodeError, AttributeError):
+                name = None
+            # The record is written before the move, so an entry never sits
+            # in the trash without its deletion time and origin.
+            _trash.write_record(d, _trash.make_record(
+                "trip", name if isinstance(name, str) and name.strip() else slug,
+                {"kind": "trip", "slug": slug, "path": "trips/" + slug}, by, when))
+            try:
+                os.replace(d, os.path.join(trash, _trash.entry_name(slug)))
+            except BaseException:
+                try:
+                    os.unlink(os.path.join(d, _trash.RECORD))
+                except OSError:
+                    pass
+                raise
 
     def remove_files(self, slug, rels):
         for rel in rels:

@@ -268,7 +268,7 @@ class HealthAndIssueTests(PanelBase):
         self.assertTrue(h["version"])
         self.assertTrue(h["checks"]["data_dir"]["ok"])
         self.assertIn("flight_store", h["checks"])
-        self.assertEqual({j["name"] for j in h["jobs"]}, {"fx-refresh", "photo-sync", "flight-watch"})
+        self.assertEqual({j["name"] for j in h["jobs"]}, {"fx-refresh", "photo-sync", "flight-watch", "trash-purge"})
         self.assertEqual((h["aeroapi"]["daily_cap"], h["aeroapi"]["monthly_cap"]),
                          (flights.DAILY_CAP, flights.MONTHLY_CAP))
         self.assertGreater(r["memory"]["rss"], 1 << 20)

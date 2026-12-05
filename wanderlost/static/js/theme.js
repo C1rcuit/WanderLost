@@ -14,6 +14,7 @@ import { api, state, rerender } from './state.js';
 import { modal } from './ui.js';
 import { jobsPanel } from './jobs.js';
 import { adminPanelButton } from './admin.js';
+import { trashPanel } from './trash.js';
 import { backupPanel } from './transfer.js';
 import { accountPanel, adminPanel, breakGlassPanel } from './accounts.js';
 import { mobileMode, setMobileMode } from './layout.js';
@@ -193,7 +194,7 @@ export function openAppearance() {
     modal('Settings', el('div', { class: 'appearance' },
       el('h4', { class: 'form-heading' }, 'Your account'), accountPanel(),
       el('h4', { class: 'form-heading' }, 'Layout'), phoneLayout(),
-      el('p', { class: 'small muted' }, 'Appearance, categories and jobs are set by an admin for everyone.')),
+      el('p', { class: 'small muted' }, 'Appearance, categories, jobs and the trash are managed by an admin for everyone.')),
     [{ label: 'Done', class: 'primary', onclick: () => true }], { noFocus: true });
     return;
   }
@@ -236,6 +237,8 @@ export function openAppearance() {
     jobsPanel(),
     el('h4', { class: 'form-heading' }, 'Data'),
     backupPanel(),
+    el('h4', { class: 'form-heading' }, 'Trash'),
+    trashPanel(),
     el('h4', { class: 'form-heading' }, 'Your account'),
     accountPanel(),
     state.me && state.me.accounts ? [el('h4', { class: 'form-heading' }, 'Accounts'), adminPanel()] : null,
@@ -245,4 +248,4 @@ export function openAppearance() {
   modal('Settings', body, [{ label: 'Done', class: 'primary', onclick: () => true }], { noFocus: true });
 }
 
-export const appearanceButton = () => btn('Settings', openAppearance, 'small topbar-btn settings-btn','Appearance (theme, mode, accent), map categories, background jobs and the full backup');
+export const appearanceButton = () => btn('Settings', openAppearance, 'small topbar-btn settings-btn','Appearance (theme, mode, accent), map categories, background jobs, the full backup and the trash');

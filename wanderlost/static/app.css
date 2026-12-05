@@ -859,6 +859,15 @@ select { color: var(--text); background: var(--surface); border: 1px solid var(-
 .job-status.status-ok { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
 .job-status.status-partial { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
 .job-status.status-failed { background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); }
+/* Settings → Trash (trash.js) */
+.trash { display: grid; gap: 8px; }
+.trash-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.trash-item { border: 1px solid var(--border); border-radius: var(--radius-m); padding: 8px 11px; background: var(--surface-2); display: grid; gap: 2px; }
+.trash-item p { margin: 0; overflow-wrap: anywhere; }
+.trash-item.expired { border-color: color-mix(in srgb, var(--warn) 50%, var(--border)); }
+.trash-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.trash-name { overflow-wrap: anywhere; }
+.trash-type { font-size: .72rem; font-weight: 600; border-radius: var(--radius-pill); padding: 1px 8px; background: var(--surface); border: 1px solid var(--border); }
 .warn-note { margin: 0; padding: 6px 9px; border-radius: var(--radius-s); background: color-mix(in srgb, var(--warn) 12%, var(--surface)); }
 
 /* -- Immich picker ------------------------------------------------------ */

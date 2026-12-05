@@ -377,7 +377,7 @@ never talks to a geocoding service and never sees a key.
 
 ### Background jobs (the app runs itself)
 
-A scheduler thread inside the server starts two jobs on its own. There is no cron, inside or
+A scheduler thread inside the server starts its jobs on its own. There is no cron, inside or
 outside a container, so the plain `python3 -m wanderlost`, the systemd unit and Docker all
 behave the same.
 
@@ -385,6 +385,7 @@ behave the same.
 |---|---|---|
 | `fx-refresh` | daily at 06:00, on | Refreshes the ECB exchange rates (as *Update rates* does). |
 | `photo-sync` | daily at 03:00, on | Runs the trip-wide photo sync for every trip: entries with a location and no photos get some. Entries that have any photo, and entries without a location, are left alone. |
+| `trash-purge` | daily at 04:30, on | Permanently erases everything that has been in the trash for more than 30 days (see [Trash](#trash)). |
 
 - **Control.** *Settings → Background jobs* shows each job's schedule, its last run and result,
   an on/off switch and *Run now*. The same is in the API (`GET /api/jobs`,
@@ -402,6 +403,25 @@ behave the same.
   waits for at most one trip.
 - **Off switch.** `WANDERLOST_SCHEDULER=off` stops jobs from starting on their own (the API and
   *Run now* still work). To stop one job, switch it off in Settings.
+
+### Trash
+
+Deleting a trip moves its folder into `DATA_DIR/.trash`, where it stays for **30 days** and
+is then erased for good by the daily `trash-purge` job. Each entry carries a record,
+`.trashinfo.json`, inside its folder: type, name, `deleted_at`, `deleted_by` and its origin
+(`trips/<slug>`). Entries from before the record existed are still understood: their time is
+`meta.json`'s `deleted_at`, else the folder's modification time, and a trip folder named
+`<slug>-<YYYYmmdd-HHMMSS>-<4 hex>` came from `trips/<slug>`.
+
+- **Settings → Trash** (admins) lists every entry with its type, name, deletion time, who
+  deleted it, where it came from, its size and when it will be erased. *Restore* moves a trip
+  back to its old slug (or `<slug>-2`… if that is taken); *Delete permanently* and *Empty trash*
+  erase from disk, each behind a confirm. An entry whose origin is unknown can be erased but
+  not restored.
+- **Safety.** Erasing touches only direct children of `.trash`, found in its listing, and never
+  follows a symbolic link; a `.trash` that is itself a link is refused. Hidden names (a leading
+  dot) are never acted on. Each clean-up that erases something adds a line to the admin
+  panel's *Issues* record (level `info`); manual restores and erases go to the audit log.
 
 ### Admin panel
 
@@ -750,7 +770,7 @@ DATA_DIR/
       attachments/       uploaded documents
       meta.json          owner, sharing and deletion record (written on the first save once accounts exist)
       activity.jsonl     one line per content edit: who, what, old and new value
-  .trash/                deleted trips are moved here, never erased (meta.json says who and when)
+  .trash/                deleted trips, erased after 30 days (see Trash); each holds .trashinfo.json
   users.json             accounts: usernames, scrypt password hashes, setup-code digests (mode 600)
   fx-rates.json          the last exchange-rate table fetched from the ECB (safe to delete)
   settings.json          app settings, e.g. the theme (safe to delete: defaults return)
@@ -1156,6 +1176,10 @@ send.
 | `POST /api/fx/refresh` | none | Fetch the ECB rates now. Returns the new table (with its `date`), or 502 with `error` (the cached table is kept) |
 | `GET /api/jobs` | | The background jobs: `{"scheduler": {"active", "now", "timezone", "poll_seconds", "settings_error"?}, "jobs": [{"name", "title", "description", "enabled", "time_of_day", "interval_minutes", "last_run_at", "last_result", "running", "next_run_at"}]}`. `active` is false when `WANDERLOST_SCHEDULER=off` (then `next_run_at` is `null`) |
 | `GET / PATCH /api/jobs/<name>` | `{"enabled"?, "time_of_day"? \| "interval_minutes"?}` | One job's state; change its switch or schedule (`interval_minutes: null` goes back to daily). Run state cannot be set. 404 for an unknown job, 422 if `settings.json` is unreadable |
+| `GET /api/trash` | | Admins. The trash: `{"retention_days", "total_size", "entries": [{"id", "type", "name", "deleted_at", "time_source" (recorded \| meta \| mtime), "deleted_by", "deleted_by_name", "origin" ({"kind", "slug", "path"} or null), "origin_source", "restorable", "size", "age_days", "purge_at", "expired"}]}`, newest first |
+| `POST /api/trash/<id>/restore` | none | Admins. Move a trashed trip back to `trips/` (its slug, or the first free `<slug>-N`): `{"restored", "slug"}`. 409 when its origin is unknown |
+| `DELETE /api/trash/<id>` | | Admins. Erase one entry from disk |
+| `POST /api/trash/empty` | none | Admins. Erase every entry: `{"removed", "bytes"}` |
 | `POST /api/jobs/<name>/run` | none | Start the job now, in the background: 202 with its state (`running: true`), 409 if it is already running. Poll `GET /api/jobs/<name>` for `last_result` |
 | `GET /api/immich/status` | | `{"configured", "reachable", "authorized"}`, booleans only |
 | `GET /api/immich/photos?date=YYYY-MM-DD` · `?album=<id>` · `?q=<text>` | | Photos in your Immich library taken on that date (local clock), in an album, or matching a smart search (exactly one parameter): `{"mode", "photos": [{"id", "taken", "name", "lat"?, "lng"?}]}`, at most 250 (100 for search). 404 when Immich is not configured, 400 for bad input, 502 when Immich fails |

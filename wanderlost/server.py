@@ -59,7 +59,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__, archive, auth, flightlog, flights, fx, ics, immich, live, photos, places, scheduler, search, settings
-from . import adminlog, locality, oidc, sharelink, totp
+from . import adminlog, locality, oidc, sharelink, totp, trash
 from .store import (IDEAS, KIND_WORDS, MAX_SHIFT_DAYS, ConflictError, Store, StoreError, TRIP_LISTS, apply_fields, blank, find, files_in,
                     VERSIONED, new_id, now_iso, shift_trip_dates)
 
@@ -1365,6 +1365,9 @@ class Handler(BaseHTTPRequestHandler):
         if parts[0] == "admin":
             self.require_admin()  # sign-ins with IP addresses, the audit trail, server health
             return self.admin_api(method, parts[1:])
+        if parts[0] == "trash":
+            self.require_admin()  # app-wide: every account's deleted trips
+            return self.trash_api(method, parts[1:])
         if parts[0] != "trips":
             raise StoreError(404, "not found")
         if len(parts) == 1:
@@ -2518,6 +2521,50 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- background jobs ------------------------------------------------------
 
+    def trash_api(self, method, rest):
+        """Settings -> Trash (admins). GET /api/trash: every entry (type,
+        name, deleted_at and where that time came from, deleted_by, origin,
+        size, age, purge date). POST /api/trash/<id>/restore: back to where
+        it came from (409 when that is not known). DELETE /api/trash/<id>:
+        erase it from disk. POST /api/trash/empty: erase everything."""
+        store = self.app.store
+        if not rest:
+            if method != "GET":
+                raise StoreError(405, "method not allowed")
+            items = trash.entries(store)
+            names = {}
+            for e in items:
+                uid = e.get("deleted_by")
+                if uid and uid not in names:
+                    u = self.app.users.get(uid)
+                    names[uid] = (u.get("display_name") or u.get("username")) if u else None
+                e["deleted_by_name"] = names.get(uid) if uid else None
+            return self.send_json(200, {"retention_days": trash.RETENTION_DAYS, "entries": items,
+                                        "total_size": sum(e["size"] for e in items)})
+        if rest == ["empty"]:
+            if method != "POST":
+                raise StoreError(405, "method not allowed")
+            self.drain_body()
+            count, size = trash.empty(store)
+            self.audit("trash-empty", None, {"removed": count, "bytes": size})
+            return self.send_json(200, {"removed": count, "bytes": size})
+        entry_id = rest[0]
+        if len(rest) == 1:
+            if method != "DELETE":
+                raise StoreError(405, "method not allowed")
+            info = trash.purge(store, entry_id)
+            self.audit("trash-delete", entry_id, {"name": adminlog.short(info["name"], 80) if info else None,
+                                                  "bytes": info["size"] if info else 0})
+            return self.send_json(200, {"deleted": entry_id})
+        if rest[1:] == ["restore"]:
+            if method != "POST":
+                raise StoreError(405, "method not allowed")
+            self.drain_body()
+            slug = trash.restore(store, entry_id)
+            self.audit("trash-restore", entry_id, {"slug": slug})
+            return self.send_json(200, {"restored": entry_id, "slug": slug})
+        raise StoreError(404, "not found")
+
     def jobs_api(self, method, rest):
         """GET /api/jobs: every job's schedule, switch and last result.
         PATCH /api/jobs/<name>: {enabled, time_of_day | interval_minutes}.
@@ -2829,6 +2876,24 @@ def photo_sync_job(app):
     return ("partial" if problems or totals["failed"] else "ok"), msg
 
 
+def trash_purge_job(app):
+    """Erase trash entries deleted more than trash.RETENTION_DAYS ago. Every
+    run that erases something leaves a line in the admin issues record."""
+    removed = trash.sweep(app.store)
+    if not removed:
+        return "Nothing older than %d days in the trash" % trash.RETENTION_DAYS
+    size = sum(e["size"] for e in removed)
+    msg = "Erased %d item%s deleted more than %d days ago (%.1f MB): %s" % (
+        len(removed), "" if len(removed) == 1 else "s", trash.RETENTION_DAYS, size / 1e6,
+        ", ".join("%s (%s)" % (e["name"], e["id"]) for e in removed))
+    scheduler.log("trash-purge: " + msg)
+    try:
+        app.admin.issue("trash-purge", msg, "info")
+    except Exception as e:  # the record must never fail the purge
+        scheduler.log("trash-purge: could not record the purge: %r" % (e,))
+    return msg
+
+
 class JobFailed(Exception):
     """A job failure whose message is meant for the Jobs panel."""
 
@@ -2844,6 +2909,9 @@ def make_jobs(app):
         scheduler.Job("flight-watch", "Flight watch",
                       "Keep tracked flights' live status current (FlightAware; inert without a key).",
                       lambda: flight_watch_job(app), interval_minutes=5),
+        scheduler.Job("trash-purge", "Trash clean-up",
+                      "Permanently erase anything that has been in the trash for more than %d days." % trash.RETENTION_DAYS,
+                      lambda: trash_purge_job(app), time_of_day="04:30"),
     ]
 
 

@@ -339,7 +339,7 @@ function editTrip() {
   const base = snapshotOf(t);
   modal('Edit trip', f.node, [
     canShare() && { label: 'Delete trip…', class: 'danger left', onclick: async () => {
-      if (!confirm('Delete "' + (t.name || 'this trip') + '"? It is moved to the data folder\'s .trash and disappears from the app.')) return false;
+      if (!confirm('Delete "' + (t.name || 'this trip') + '"? It is moved to the trash (Settings → Trash, for admins) and permanently erased after 30 days.')) return false;
       try { await api('DELETE', tpath('')); location.hash = '#/'; } catch (e) { toast(e.message, true); return false; }
     } },
     { label: 'Cancel', class: 'ghost', onclick: () => true },

@@ -270,7 +270,7 @@ class JobsApiTests(Base):
     def test_jobs_state_route_and_defaults(self):
         d = self.ok("GET", "/api/jobs")
         jobs = {j["name"]: j for j in d["jobs"]}
-        self.assertEqual(list(jobs), ["fx-refresh", "photo-sync", "flight-watch"])
+        self.assertEqual(list(jobs), ["fx-refresh", "photo-sync", "flight-watch", "trash-purge"])
         self.assertEqual((jobs["fx-refresh"]["enabled"], jobs["fx-refresh"]["time_of_day"]), (True, "06:00"))
         self.assertEqual((jobs["photo-sync"]["enabled"], jobs["photo-sync"]["time_of_day"]), (True, "03:00"))
         for j in jobs.values():
