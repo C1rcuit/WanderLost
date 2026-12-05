@@ -62,6 +62,20 @@ def _in(addr, nets):
     return any(addr.version == n.version and addr in n for n in nets)
 
 
+def client_address(peer, forwarded_for=None):
+    """The address a request comes from, by the rule request_is_local()
+    uses: the TCP peer, or, when the peer is loopback (the reverse proxy on
+    this machine) and passes on X-Forwarded-For, the address the proxy
+    appended (the right-most one). For records (the admin panel's sign-in
+    log), not for decisions."""
+    addr = _address(peer)
+    if addr is not None and addr.is_loopback and forwarded_for:
+        last = forwarded_for.split(",")[-1].strip()
+        if last:
+            return last[:64]
+    return peer
+
+
 class Policy:
     def __init__(self, local=None, nonlocal_=None, loopback_xff_required=False):
         self.local = parse_networks(local, DEFAULT_LOCAL)

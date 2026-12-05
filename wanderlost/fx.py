@@ -27,7 +27,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
-from . import photos
+from . import adminlog, photos
 from .photos import _HttpsOnlyRedirects
 
 ECB_URL = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml"
@@ -161,7 +161,9 @@ class Rates:
     def _refresh(self):
         self.last_attempt = self.clock()
         try:
-            date, rates = parse_ecb(http_get(ECB_URL))
+            with adminlog.services.call("ecb", "rate refresh"):
+                body = http_get(ECB_URL)
+            date, rates = parse_ecb(body)
             table = {"base": BASE, "date": date, "fetched_at": _now_iso(),
                      "rates": dict(sorted(rates.items()))}
             self._store(table)

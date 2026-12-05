@@ -838,6 +838,17 @@ select { color: var(--text); background: var(--surface); border: 1px solid var(-
 /* -- background jobs (Settings) ----------------------------------------- */
 
 .jobs { display: grid; gap: 10px; }
+/* Settings → Admin panel (admin.js) */
+.admin-panel { display: grid; gap: 10px; }
+.admin-section { border: 1px solid var(--border); border-radius: var(--radius-s, 8px); padding: 8px 10px; }
+.admin-section > summary { cursor: pointer; }
+.admin-section h5 { margin: 12px 0 4px; }
+.admin-table-wrap { overflow-x: auto; max-height: 420px; overflow-y: auto; }
+.admin-table { border-collapse: collapse; width: 100%; font-size: 0.82rem; }
+.admin-table th, .admin-table td { text-align: left; vertical-align: top; padding: 3px 8px 3px 0;
+  border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.admin-table th { position: sticky; top: 0; background: var(--surface); }
+.admin-table tr.admin-bad td { color: var(--danger); }
 .job { border: 1px solid var(--border); border-radius: var(--radius-m); padding: 9px 11px; background: var(--surface-2); display: grid; gap: 3px; }
 .job.off { opacity: .8; }
 .job p { margin: 0; }

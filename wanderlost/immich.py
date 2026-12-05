@@ -43,7 +43,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import photos
+from . import adminlog, photos
 
 TIMEOUT = 15                # seconds per request
 MAX_JSON = 8 << 20          # per JSON answer (album listings can be large)
@@ -126,9 +126,12 @@ class Client:
         if body is not None:
             data = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
+        # The operation names the endpoint, not the ids in it.
+        operation = " ".join(p for p in path.strip("/").split("/") if not re.search(r"\d", p))[:40] or "request"
         for attempt in range(photos.RETRIES + 1):
             try:
-                return http_get(url, limit, headers, data)
+                with adminlog.services.call("immich", operation):
+                    return http_get(url, limit, headers, data)
             except RateLimited as e:
                 if attempt >= photos.RETRIES:
                     raise

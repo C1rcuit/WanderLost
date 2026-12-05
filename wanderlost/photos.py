@@ -34,7 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import __version__
+from . import __version__, adminlog
 
 MAX_PHOTOS = 9
 TIMEOUT = 10                 # seconds, per request
@@ -188,9 +188,11 @@ def http_get(url, limit, headers=None, data=None):
 def request(url, limit, headers=None, data=None):
     """http_get() with patience: on RateLimited, wait and retry, up to RETRIES
     times. Still rate limited after that, the RateLimited is raised."""
+    service, operation = adminlog.classify_url(url)
     for attempt in range(RETRIES + 1):
         try:
-            return http_get(url, limit, headers, data)
+            with adminlog.services.call(service, operation):
+                return http_get(url, limit, headers, data)
         except RateLimited as e:
             if attempt >= RETRIES:
                 raise

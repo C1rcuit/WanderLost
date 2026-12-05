@@ -59,7 +59,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__, archive, auth, flightlog, flights, fx, ics, immich, live, photos, places, scheduler, search, settings
-from . import locality, oidc, sharelink, totp
+from . import adminlog, locality, oidc, sharelink, totp
 from .store import (IDEAS, KIND_WORDS, MAX_SHIFT_DAYS, ConflictError, Store, StoreError, TRIP_LISTS, apply_fields, blank, find, files_in,
                     VERSIONED, new_id, now_iso, shift_trip_dates)
 
@@ -255,7 +255,11 @@ class App:
         self.cover_lock = threading.Lock()  # new-trip cover searches run one at a time
         self.fx = fx.Rates(config.data_dir)  # exchange rates; fx.Rates.refresh() is schedulable
         self.immich = immich.Client(config.immich_url, config.immich_key)
-        self.scheduler = scheduler.Scheduler(self.store, make_jobs(self))
+        # The admin panel's records (adminlog.py): bounded files in
+        # DATA_DIR/admin; outbound-call counters flush on the scheduler's tick.
+        self.admin = adminlog.AdminLog(self.store.root)
+        self.scheduler = scheduler.Scheduler(self.store, make_jobs(self), on_tick=adminlog.services.flush,
+                                             on_issue=self.admin.issue)
         # Presence leases and SSE subscriptions (in memory, see live.py);
         # every activity line written becomes a `changed` event.
         self.live = live.Hub()
@@ -483,6 +487,7 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         except Exception as e:
             self.log_message("download %s failed: %r", filename, e)
+            self.app.admin.issue("download", "%s failed: %r" % (filename, e))
             self.close_connection = True
 
     def read_json(self):
@@ -606,6 +611,10 @@ class Handler(BaseHTTPRequestHandler):
             pass
         except Exception as e:  # pragma: no cover - last-resort guard
             self.log_message("error: %r", e)
+            try:
+                self.app.admin.issue("request", "%s %s: %r" % (method, sharelink.redact(path), e))
+            except Exception:
+                pass
             try:
                 self.send_error_json(500, "internal error")
             except Exception:
@@ -736,6 +745,26 @@ class Handler(BaseHTTPRequestHandler):
     def client_ip(self):
         return self.client_address[0] if self.client_address else "?"
 
+    # -- admin panel records (adminlog.py) ------------------------------------
+
+    def source_ip(self):
+        """The client's address for the records: the peer, or what the
+        local reverse proxy says it forwarded (locality.client_address)."""
+        return locality.client_address(self.client_ip(), self.headers.get("X-Forwarded-For"))
+
+    def record_login(self, username, method, result, second_factor=None, reason=None):
+        self.app.admin.login(username, self.source_ip(), method, result, second_factor, reason,
+                             peer=self.client_ip())
+
+    def audit(self, action, target=None, detail=None, principal=None):
+        p = principal or self.principal
+        if p is None:
+            actor = {"id": "_system", "name": "system"}
+        else:
+            d = p.describe()
+            actor = {"id": p.id, "name": d["username"] or d["display_name"] or p.kind}
+        self.app.admin.audit(actor, action, target, detail, self.source_ip())
+
     def is_local(self):
         """Did this request reach the app directly from a local source? From
         the TCP peer, never a header a remote client controls (locality.py)."""
@@ -824,20 +853,25 @@ class Handler(BaseHTTPRequestHandler):
         if method != "POST":
             return self.login_page()
         if not self.password_allowed():
+            self.record_login("", "password", "failure", reason="password sign-in refused: not a local request")
             return self.local_only_refusal()
         form = self.read_form()
-        if not form["_form_ok"]:
-            return self.login_page(400, "The sign-in form had expired. Please try again.")
         username = form.get("username", "").strip().lower()[:64]
+        how = "password" if username else "shared password"
+        if not form["_form_ok"]:
+            self.record_login(username, how, "failure", reason="sign-in form expired")
+            return self.login_page(400, "The sign-in form had expired. Please try again.")
         password = form.get("password", "")[:auth.MAX_PASSWORD]
         keys = ["ip:" + self.client_ip(), "user:" + (username or "<shared>")]
         wait = app.throttle.wait(keys)
         if wait:
+            self.record_login(username, how, "failure", reason="throttled (too many failures)")
             return self.login_page(429, "Too many failed sign-ins. Try again in %d seconds." % wait,
                                    {"Retry-After": str(wait)})
         principal = self.authenticate(username, password)
         if not principal:
             app.throttle.fail(keys)
+            self.record_login(username, how, "failure", reason="wrong username or password")
             return self.login_page(200, GENERIC_LOGIN_ERROR)
         if principal.kind == "user":
             # An account's password is only the first step: then its code
@@ -847,8 +881,12 @@ class Handler(BaseHTTPRequestHandler):
             # correct password would hand a password holder unlimited
             # code guesses, one fresh pending sign-in at a time.
             # second_factor clears them when the code succeeds.
+            self.record_login(username, how, "pending",
+                              "required" if principal.user.get("totp_secret") else "enrollment required",
+                              "password accepted")
             return self.begin_second_factor(principal.user)
         app.throttle.clear(keys)
+        self.record_login("", how, "success", "not required")
         cookie, _ = self.start_session(None, principal.kind, "password")
         self.send_bytes(303, "text/plain", b"", {"Location": "/", "Set-Cookie": cookie})
 
@@ -894,10 +932,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.second_factor_page(200, pending, user)
         form = self.read_form()
         if not form["_form_ok"]:
+            self.record_login(user["username"], "password", "failure", "not checked", "code form expired")
             return self.second_factor_page(400, pending, user, "The form had expired. Please try again.")
         keys = ["ip:" + self.client_ip(), "user:" + user["username"]]
         wait = app.throttle.wait(keys)
         if wait:
+            self.record_login(user["username"], "password", "failure", "not checked", "throttled (too many failures)")
             return self.second_factor_page(429, pending, user, "Too many failed attempts. Try again in %d seconds."
                                            % wait, {"Retry-After": str(wait)})
         code = form.get("code", "")[:16]
@@ -908,6 +948,8 @@ class Handler(BaseHTTPRequestHandler):
             ok = app.users.accept_totp(user["id"], code)
         if not ok:
             app.throttle.fail(keys)
+            self.record_login(user["username"], "password", "failure", "failed",
+                              "wrong or reused code" + (" (enrolling)" if enrolling else ""))
             if app.pending_2fa.failed(pending["key"]):
                 return self.login_page(200, "Too many wrong codes. Please sign in again.", {"Set-Cookie": clear})
             return self.second_factor_page(200, pending, user, "That code is not right (or was already used). "
@@ -916,6 +958,7 @@ class Handler(BaseHTTPRequestHandler):
         app.throttle.clear(keys)
         if enrolling:
             self.log_message("2fa enrolled for account %s", user["id"])
+        self.record_login(user["username"], "password", "success", "enrolled" if enrolling else "passed")
         cookie, _ = self.start_session(user["id"], "user", "password")
         self.send_bytes(303, "text/plain", b"", {"Location": "/", "Set-Cookie": [cookie, clear]})
 
@@ -929,6 +972,8 @@ class Handler(BaseHTTPRequestHandler):
             url, state = app.oidc.start(self.headers.get("Host"))
         except oidc.OIDCError as e:
             self.log_message("oidc start failed: %s", e)
+            self.record_login("", "oidc", "failure", reason="identity provider unreachable")
+            app.admin.issue("oidc", "sign-in start failed: %s" % e)
             return self.login_page(502, "Authelia could not be reached. Please try again later.")
         self.send_bytes(303, "text/plain", b"", {
             "Location": url, "Set-Cookie": self.short_cookie("wl_oidc", state, oidc.PENDING_TTL)})
@@ -946,30 +991,41 @@ class Handler(BaseHTTPRequestHandler):
         have = self.cookie("wl_oidc")
         if not state or not have or not hmac.compare_digest(state.encode("utf-8", "replace"), have.encode()):
             self.log_message("oidc callback refused: state missing or not this browser's")
+            self.record_login("", "oidc", "failure", reason="state missing or not this browser's")
             app.oidc.take_pending(state)  # a state seen without its cookie is burned
             return self.login_page(400, GENERIC_OIDC_ERROR, clear)
         rec = app.oidc.take_pending(state)
         if rec is None:
             self.log_message("oidc callback refused: unknown, used or expired state")
+            self.record_login("", "oidc", "failure", reason="unknown, used or expired state")
             return self.login_page(400, GENERIC_OIDC_ERROR, clear)
         if query.get("error"):
             self.log_message("oidc provider answered error=%s", query.get("error", "")[:100])
+            self.record_login("", "oidc", "failure", reason="provider answered error=%s" % query.get("error", "")[:100])
             return self.login_page(400, "Sign-in with Authelia was cancelled or refused.", clear)
         try:
             claims = app.oidc.finish(rec, query.get("code", ""))
         except oidc.OIDCError as e:
             self.log_message("oidc sign-in failed: %s", e)
+            self.record_login("", "oidc", "failure", reason="token exchange or verification failed")
+            app.admin.issue("oidc", "sign-in failed: %s" % e)
             return self.login_page(502, GENERIC_OIDC_ERROR, clear)
         try:
             user, how = app.users.oidc_account(claims)
         except StoreError as e:
             self.log_message("oidc sign-in not mapped to an account: %s", e.message)
+            self.record_login(claims.get("preferred_username") or "", "oidc", "failure",
+                              reason="not mapped to an account: %s" % e.message)
             return self.login_page(e.status if e.status in (403, 409) else 400, e.message, clear)
         if user["disabled"]:
+            self.record_login(user["username"], "oidc", "failure", reason="account disabled")
             return self.login_page(403, "That account is disabled.", clear)
         if how != "sub":
             self.log_message("oidc identity %s account %s (by %s)", "created as" if how == "created" else "linked to",
                              user["id"], how)
+        self.record_login(user["username"], "oidc", "success", "at the identity provider")
+        if how == "created":
+            self.audit("account-create", user["username"], {"via": "oidc"}, principal=Principal("user", user))
         cookie, _ = self.start_session(user["id"], "user", "oidc")
         self.send_bytes(303, "text/plain", b"", {"Location": "/", "Set-Cookie": [cookie, clear["Set-Cookie"]]})
 
@@ -1041,6 +1097,7 @@ class Handler(BaseHTTPRequestHandler):
                                                 auth.hash_password(pw))
         except StoreError as e:
             return self.form_page(e.status, "set up", "/setup", fields, "Create admin account", e.message)
+        self.audit("account-create", user["username"], {"is_admin": True, "first_admin": True}, principal=p)
         if p.session:
             app.sessions.revoke(key=p.session["key"])
         return self.begin_second_factor(user)  # the new admin enrolls 2FA before the first session
@@ -1073,6 +1130,7 @@ class Handler(BaseHTTPRequestHandler):
             auth.check_new_password(pw)
             if not app.users.peek_token(form.get("token", "")):
                 app.throttle.fail(keys)
+                self.record_login("", "setup code", "failure", reason="setup code not valid")
                 raise StoreError(400, "this setup code is not valid: it may have expired or been used already")
             user = app.users.redeem_token(form.get("token", ""), auth.hash_password(pw))
         except StoreError as e:
@@ -1080,6 +1138,7 @@ class Handler(BaseHTTPRequestHandler):
                                   script=script)
         app.sessions.revoke_user(user["id"])
         app.pending_2fa.drop_user(user["id"])
+        self.audit("account-password-set", user["username"], {"via": "setup code"}, principal=Principal("user", user))
         return self.begin_second_factor(user)  # then the code, or enrolling one
 
     # -- static + files -----------------------------------------------------
@@ -1214,11 +1273,13 @@ class Handler(BaseHTTPRequestHandler):
             meta, token = store.update_meta(slug, lambda m: sharelink.mint(m, self.principal.id, days))
             view = self.share_link_view(meta)
             self.log(slug, "share-link", None, "share_link", None, view["expires_at"] or "no expiry")
+            self.audit("share-link-create", slug, {"expires_at": view["expires_at"]})
             return self.send_json(201, dict(view, token=token, path="/s/" + token))
         if method == "DELETE":
             meta, revoked = store.update_meta(slug, sharelink.revoke)
             if revoked:
                 self.log(slug, "share-link-revoke", None, "share_link", "active", "revoked")
+                self.audit("share-link-revoke", slug)
             return self.send_json(200, self.share_link_view(meta))
         raise StoreError(405, "method not allowed")
 
@@ -1257,14 +1318,20 @@ class Handler(BaseHTTPRequestHandler):
                 # App-wide: theme and categories are everyone's, and "auth"
                 # decides who can sign in. Admins only.
                 self.require_admin()
-                return self.send_json(200, self.update_settings(self.read_json()))
+                data = self.read_json()
+                result = self.update_settings(data)
+                self.audit("settings-change", "settings", settings_detail(data))
+                return self.send_json(200, result)
             raise StoreError(405, "method not allowed")
         if parts == ["settings", "categories", "rename"] and method == "POST":
             self.require_admin()  # it rewrites entries in every trip
             data = self.read_json()
             if not isinstance(data, dict):
                 raise StoreError(400, "expected a JSON object")
-            return self.send_json(200, store.rename_category(data.get("from"), data.get("to"), by=p.id))
+            result = store.rename_category(data.get("from"), data.get("to"), by=p.id)
+            self.audit("settings-category-rename", "categories",
+                       {"from": adminlog.short(str(data.get("from")), 60), "to": adminlog.short(str(data.get("to")), 60)})
+            return self.send_json(200, result)
         if parts[0] == "places":
             return self.places_api(method, parts[1:], query)
         if parts == ["search"]:
@@ -1276,6 +1343,7 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["backup"] and method == "GET":
             self.require_admin()  # every trip, and users.json
             name = archive.backup_name()
+            self.audit("backup-download", name + ".zip")
             return self.send_stream("application/zip", name + ".zip",
                                     lambda out: archive.write_backup_zip(store, out, name))
         if parts == ["sample"] and method == "POST":
@@ -1294,6 +1362,9 @@ class Handler(BaseHTTPRequestHandler):
         if parts[0] == "jobs":
             self.require_admin()  # app-wide schedules; the photo sync touches every trip
             return self.jobs_api(method, parts[1:])
+        if parts[0] == "admin":
+            self.require_admin()  # sign-ins with IP addresses, the audit trail, server health
+            return self.admin_api(method, parts[1:])
         if parts[0] != "trips":
             raise StoreError(404, "not found")
         if len(parts) == 1:
@@ -1302,6 +1373,7 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST":
                 trip = store.create_trip(self.read_json(), owner_id=p.id if p.kind == "user" else None)
                 self.log(trip["slug"], "create-trip")
+                self.audit("trip-create", trip["slug"], {"via": "new"})
                 start_auto_cover(self.app, trip["slug"], trip["name"])
                 return self.send_json(201, trip)
             raise StoreError(405, "method not allowed")
@@ -1344,6 +1416,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, dict(trip, merge=merge) if merge else trip)
             if method == "DELETE":
                 store.delete_trip(slug, by=p.id)
+                self.audit("trip-delete", slug)
                 return self.send_json(200, {"deleted": slug})
             raise StoreError(405, "method not allowed")
         if rest == ["days"] and method == "POST":
@@ -1366,6 +1439,7 @@ class Handler(BaseHTTPRequestHandler):
         if rest == ["export"] and method == "GET":
             store.load(slug)  # a 404 / 422 here, before the download starts
             name = "wanderlost-trip-%s-%s.zip" % (slug, time.strftime("%Y-%m-%d"))
+            self.audit("trip-export", slug)
             return self.send_stream("application/zip", name, lambda out: archive.write_trip_zip(store, slug, out))
         if rest == ["calendar.ics"] and method == "GET":
             body = ics.trip_calendar(store.load(slug)).encode("utf-8")
@@ -1462,6 +1536,10 @@ class Handler(BaseHTTPRequestHandler):
     def places_api(self, method, rest, query):
         """Read-only place search (see places.py). The Google key, when set,
         is used here on the server and never appears in an answer."""
+        with adminlog.context("place " + (rest[0] if rest else "search")[:20]):
+            return self._places_api(method, rest, query)
+
+    def _places_api(self, method, rest, query):
         if method != "GET":
             raise StoreError(405, "method not allowed")
         key = self.app.config.google_key
@@ -1524,6 +1602,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise StoreError(405, "method not allowed")
             flights.sync_from_trips(app.store, fstore, now=stamp)
             visible = [r for r in fstore.list() if self.flight_visible(r)]
+            self.audit("flights-export", archive.flights_name(now), {"flights": len(visible)})
             return self.send_stream("application/zip", archive.flights_name(now),
                                     lambda out: archive.write_flights_zip(visible, out, now))
         if parts == ["import"]:
@@ -1534,6 +1613,7 @@ class Handler(BaseHTTPRequestHandler):
             self.require_admin()
             if not fstore.delete(parts[0]):
                 raise StoreError(404, "no such tracked flight")
+            self.audit("flight-delete", parts[0])
             return self.send_json(200, {"ok": True})
         if len(parts) == 2 and parts[1] == "refresh" and method == "POST":
             self.require_admin()
@@ -1634,6 +1714,7 @@ class Handler(BaseHTTPRequestHandler):
             rec["snapshot"] = flights.hand_snapshot(rec, dep_utc, arr_utc, now)
             rec["lookup_note"] = flights.HAND_NOTE if state is not None else flights.HAND_NOTE_UNTRACKED
         fstore.put(rec)
+        self.audit("flight-add", rec.get("id") or ident, {"ident": ident, "date": date})
         return self.send_json(201, {"flight": rec, "already_tracked": False, "from_trip": False,
                                     "message": message})
 
@@ -1683,6 +1764,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 table = rates.refresh()
             except fx.FxError as e:
+                self.app.admin.issue("exchange rates", "refresh failed: %s" % e)
                 raise StoreError(502, "exchange rates could not be updated: %s" % e)
             return self.send_json(200, dict(table, available=True))
         if rest in ([], ["refresh"]):
@@ -1930,6 +2012,7 @@ class Handler(BaseHTTPRequestHandler):
             except FileNotFoundError:
                 pass
         result.pop("added_ids", None)
+        self.audit("flights-import", None, {k: v for k, v in result.items() if isinstance(v, (int, float)) and not isinstance(v, bool)})
         self.send_json(200, result)
 
     # -- photo fetching -----------------------------------------------------
@@ -1949,7 +2032,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.app.fetch_lock.acquire(blocking=False):
             raise StoreError(409, "a photo fetch is already running; try again when it finishes")
         try:
-            result = fetch_into_entry(self.app, slug, entry, only_if_empty=False)
+            with adminlog.context("entry photos"):
+                result = fetch_into_entry(self.app, slug, entry, only_if_empty=False)
         finally:
             self.app.fetch_lock.release()
         if result["status"] == "fetched":
@@ -1982,12 +2066,15 @@ class Handler(BaseHTTPRequestHandler):
             raise StoreError(400, "this entry has no map location; set it, or pick a search result first")
         result = {"entry": eid, "status": "none"}
         try:
-            found = photos.fetch_description(name.strip(), lat, lng, wiki)
+            with adminlog.context("description"):
+                found = photos.fetch_description(name.strip(), lat, lng, wiki)
         except photos.FetchError as e:
             found = None
             result.update(status="error", message=str(e).replace("the photo source", "Wikipedia"))
+            self.app.admin.issue("description", "%s/%s: %s" % (slug, eid, result["message"]), "warning")
         except Exception as e:  # an answer shaped unlike the documented API
             sys.stderr.write("description fetch for %s failed: %r\n" % (eid, e))
+            self.app.admin.issue("description", "%s/%s: unexpected answer: %r" % (slug, eid, e))
             found = None
             result.update(status="error", message="Wikipedia sent an unexpected answer")
         if found:
@@ -2010,7 +2097,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.app.fetch_lock.acquire(blocking=False):
             raise StoreError(409, "a photo fetch is already running; try again when it finishes")
         try:
-            summary, results = sync_trip_photos(self.app, slug)
+            with adminlog.context("photo sync"):
+                summary, results = sync_trip_photos(self.app, slug)
         finally:
             self.app.fetch_lock.release()
         if summary["fetched"]:
@@ -2145,6 +2233,7 @@ class Handler(BaseHTTPRequestHandler):
                 meta["owner_id"], meta["acl"] = p.id, {}
             self.app.store.update_meta(slug, own)
         self.log(slug, action)
+        self.audit("trip-create", slug, {"via": action.replace("create-trip", "sample")})
 
     def visible_trips(self):
         """The trips list, cut to the trips this principal may open, each
@@ -2229,6 +2318,7 @@ class Handler(BaseHTTPRequestHandler):
                 app.throttle.fail(keys)
                 raise StoreError(403, "the current password is not right")
             app.users.set_password_hash(p.id, auth.hash_password(new))
+            self.audit("account-password-change", p.user["username"])
             app.sessions.revoke_user(p.id)
             token, sess = app.sessions.create(p.id, "user", (p.session or {}).get("method"))
             self.principal = Principal("user", app.users.get(p.id), sess)
@@ -2264,6 +2354,7 @@ class Handler(BaseHTTPRequestHandler):
                 user = app.users.create(data.get("username"), data.get("display_name"), data.get("is_admin", False),
                                         email=data.get("email") or "")
                 token, expires = app.users.issue_token(user["id"], "setup")
+                self.audit("account-create", user["username"], {"is_admin": bool(user.get("is_admin"))})
                 return self.send_json(201, {"user": auth.public_user(user), "token": token, "expires_at": expires})
             raise StoreError(405, "method not allowed")
         uid = rest[0]
@@ -2294,6 +2385,9 @@ class Handler(BaseHTTPRequestHandler):
             if user["disabled"]:
                 app.sessions.revoke_user(uid)
                 app.pending_2fa.drop_user(uid)
+            action = {True: "account-disable", False: "account-enable"}.get(data.get("disabled"), "account-update")
+            self.audit(action, user["username"], {k: data[k] for k in ("display_name", "email", "is_admin", "disabled")
+                                                  if k in data})
             return self.send_json(200, {"user": auth.public_user(user)})
         if rest[1:] == ["totp-reset"]:
             # Recovery: the account's authenticator is lost. Its 2FA is removed
@@ -2305,6 +2399,7 @@ class Handler(BaseHTTPRequestHandler):
             app.sessions.revoke_user(uid)
             app.pending_2fa.drop_user(uid)
             self.log_message("2fa reset for account %s by %s", uid, self.principal.id)
+            self.audit("account-2fa-reset", user["username"])
             return self.send_json(200, {"user": auth.public_user(user)})
         if rest[1:] == ["oidc-unlink"]:
             # A wrong link: the next OIDC sign-in matches (or creates) again.
@@ -2318,6 +2413,7 @@ class Handler(BaseHTTPRequestHandler):
             user = app.users.update(uid, unlink)
             app.sessions.revoke_where(lambda sess: sess["user_id"] == uid and sess.get("method") == "oidc")
             self.log_message("oidc link removed from account %s by %s", uid, self.principal.id)
+            self.audit("account-oidc-unlink", user["username"])
             return self.send_json(200, {"user": auth.public_user(user)})
         if rest[1:] == ["reset"]:
             if method != "POST":
@@ -2329,6 +2425,7 @@ class Handler(BaseHTTPRequestHandler):
             if user["disabled"]:
                 raise StoreError(409, "enable the account before issuing a reset code")
             token, expires = app.users.issue_token(uid, "reset")
+            self.audit("account-password-reset", user["username"], {"via": "reset code issued"})
             return self.send_json(200, {"user": auth.public_user(user), "token": token, "expires_at": expires})
         raise StoreError(404, "not found")
 
@@ -2380,6 +2477,7 @@ class Handler(BaseHTTPRequestHandler):
                 return old
             _, old = store.update_meta(slug, share)
             self.log(slug, "share", uid, "role", old, new)
+            self.audit("trip-share", slug, {"user": (user or {}).get("username") or uid, "from": old, "to": new})
             return self.send_json(200, self.access_view(slug, role))
         if rest == ["transfer"] and method == "POST":
             data = self.read_json()
@@ -2399,6 +2497,7 @@ class Handler(BaseHTTPRequestHandler):
                 return old
             _, old = store.update_meta(slug, transfer)
             self.log(slug, "transfer", uid, "owner_id", old, uid)
+            self.audit("trip-transfer", slug, {"to": user["username"]})
             new_role = self.trip_role(slug)
             return self.send_json(200, self.access_view(slug, new_role))
         if rest == ["leave"] and method == "POST":
@@ -2438,6 +2537,7 @@ class Handler(BaseHTTPRequestHandler):
                 patch = self.read_json()
                 self.app.store.update_settings_section(
                     "scheduler", lambda ns: scheduler.apply_patch(ns, name, patch, sched.jobs))
+                self.audit("job-settings-change", name, patch if isinstance(patch, dict) else None)
                 return self.send_json(200, sched.job_state(name))
             raise StoreError(405, "method not allowed")
         if rest[1:] == ["run"]:
@@ -2446,8 +2546,99 @@ class Handler(BaseHTTPRequestHandler):
             self.drain_body()
             if not sched.start_job(name, trigger="manual"):
                 raise StoreError(409, "%s is already running" % name)
+            self.audit("job-run", name)
             return self.send_json(202, sched.job_state(name))
         raise StoreError(404, "not found")
+
+    # -- admin panel (adminlog.py) ----------------------------------------------
+
+    ADMIN_SECTIONS = ("logins", "audit", "services", "health", "resources", "issues")
+
+    def admin_api(self, method, rest):
+        """GET /api/admin: every section; GET /api/admin/<section> one of
+        logins, audit, services, health, resources, issues. Read-only, and
+        reading is not itself recorded. Admins only (checked by api())."""
+        if method != "GET":
+            raise StoreError(405, "method not allowed")
+        if not rest or rest == [""]:
+            return self.send_json(200, {s: self.admin_section(s) for s in self.ADMIN_SECTIONS})
+        if len(rest) == 1 and rest[0] in self.ADMIN_SECTIONS:
+            return self.send_json(200, self.admin_section(rest[0]))
+        raise StoreError(404, "not found")
+
+    def admin_section(self, name):
+        app = self.app
+        if name == "logins":
+            return app.admin.logins_view()
+        if name == "audit":
+            return app.admin.audit_view()
+        if name == "issues":
+            return app.admin.issues_view()
+        if name == "services":
+            cfg = app.config
+            expected = {"wikipedia", "ecb"}
+            expected |= {"google"} if cfg.google_key else {"wikimedia", "nominatim"}
+            if cfg.flightaware_key:
+                expected.add("aeroapi")
+            if app.oidc.enabled:
+                expected.add("oidc")
+            if app.immich.configured:
+                expected.add("immich")
+            return app.admin.services_view(expected, cfg.basemaps)
+        if name == "resources":
+            return adminlog.resources(app.store.root)
+        return admin_health(app)
+
+
+def admin_health(app):
+    """The panel's health section, sampled now."""
+    now = time.time()
+    root = app.store.root
+    checks = {}
+    try:
+        os.listdir(root)
+        checks["data_dir"] = {"ok": os.access(root, os.W_OK), "path": root,
+                              "message": "readable and writable" if os.access(root, os.W_OK) else "not writable"}
+    except OSError as e:
+        checks["data_dir"] = {"ok": False, "path": root, "message": e.strerror or str(e)}
+    fdir = os.path.join(root, "flights")
+    today = scheduler.now_local().date().isoformat()
+    usage = None
+    if not os.path.isdir(fdir):
+        checks["flight_store"] = {"ok": True, "message": "no flights stored yet"}
+    else:
+        try:
+            n = sum(1 for f in os.listdir(fdir) if f.endswith(".json") and not f.startswith("_"))
+            checks["flight_store"] = {"ok": os.access(fdir, os.R_OK), "message": "%d tracked flight%s"
+                                      % (n, "" if n == 1 else "s")}
+            usage = flights.FlightStore(root).usage(today)
+        except OSError as e:
+            checks["flight_store"] = {"ok": False, "message": e.strerror or str(e)}
+    sched = app.scheduler.states()
+    return {
+        "now": adminlog.now_iso(now), "started_at": adminlog.now_iso(adminlog.PROCESS_START),
+        "uptime_s": int(now - adminlog.PROCESS_START),
+        "version": __version__, "commit": adminlog.COMMIT, "pid": os.getpid(),
+        "checks": checks,
+        "scheduler": sched["scheduler"],
+        "jobs": [{k: j[k] for k in ("name", "title", "enabled", "running", "last_run_at", "next_run_at")}
+                 | {"last_status": (j["last_result"] or {}).get("status"),
+                    "last_message": (j["last_result"] or {}).get("message")} for j in sched["jobs"]],
+        "aeroapi": {"configured": bool(app.config.flightaware_key), "usage": usage,
+                    "daily_cap": flights.DAILY_CAP, "monthly_cap": flights.MONTHLY_CAP,
+                    "per_run_cap": flights.PER_RUN_CAP},
+    }
+
+
+def settings_detail(data):
+    """What a settings save changed, for the audit log: the sections, and
+    the sign-in switch's value (nothing else there is worth a line)."""
+    if not isinstance(data, dict):
+        return None
+    out = {"sections": sorted(str(k) for k in data)[:20]}
+    if isinstance(data.get("auth"), dict) and "break_glass" in data["auth"]:
+        out["break_glass"] = data["auth"]["break_glass"]
+    return out
 
 
 # Routes under /api/trips/<slug> that need more than "viewer" to read or
@@ -2618,7 +2809,8 @@ def photo_sync_job(app):
             problems.append("%s: skipped, a photo fetch was running" % t["slug"])
             continue
         try:
-            summary, _ = sync_trip_photos(app, t["slug"])
+            with adminlog.context("photo sync (scheduled)"):
+                summary, _ = sync_trip_photos(app, t["slug"])
             if summary["fetched"]:
                 app.store.append_activity(t["slug"], "_job", "fetch-photos", None, "photos", None, summary["fetched"])
         except StoreError as e:  # the trip vanished or broke mid-run
@@ -2704,9 +2896,11 @@ def fetch_into_entry(app, slug, entry, only_if_empty):
     try:
         found = photos.find_photos(place_name(entry), entry["lat"], entry["lng"], app.config.google_key)
     except photos.FetchError as e:
+        app.admin.issue("photos", "%s/%s: %s" % (slug, entry["id"], e), "warning")
         return entry_result(entry, "error", source=source, message=str(e))
     except Exception as e:  # an answer shaped unlike the documented API
         sys.stderr.write("photo fetch for %s failed: %r\n" % (entry["id"], e))
+        app.admin.issue("photos", "%s/%s: unexpected answer: %r" % (slug, entry["id"], e))
         return entry_result(entry, "error", source=source, message="the photo source sent an unexpected answer")
     if not found:
         return entry_result(entry, "none", source=source, message="no photos found for this place")
@@ -2769,13 +2963,15 @@ def auto_cover(app, slug, name):
     raises: a failure leaves the trip exactly as it was created."""
     store = app.store
     try:
-        with app.cover_lock:  # one search at a time, gentle with Commons
+        with app.cover_lock, adminlog.context("title photo"):  # one search at a time, gentle with Commons
             found = photos.find_cover(name)
     except photos.FetchError as e:
         sys.stderr.write("auto cover for %s: %s\n" % (slug, e))
+        app.admin.issue("title photo", "%s: %s" % (slug, e), "warning")
         return "error"
     except Exception as e:  # an answer shaped unlike the documented API
         sys.stderr.write("auto cover for %s failed: %r\n" % (slug, e))
+        app.admin.issue("title photo", "%s: unexpected answer: %r" % (slug, e))
         return "error"
     if not found:
         return "none"
@@ -2851,6 +3047,7 @@ class WanderlostServer(ThreadingHTTPServer):
 
     def server_close(self):
         self.app.scheduler.stop()
+        adminlog.services.flush()  # the outbound-call counters' last batch
         self.app.live.close()  # ends every open event stream
         super().server_close()
 

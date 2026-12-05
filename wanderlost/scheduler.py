@@ -230,8 +230,14 @@ def is_due(cfg, now, started):
 # ---------------------------------------------------------------------------
 
 class Scheduler:
-    def __init__(self, store, jobs, clock=now_local, poll=POLL):
+    def __init__(self, store, jobs, clock=now_local, poll=POLL, on_tick=None, on_issue=None):
         self.store = store
+        # Hooks for the admin panel (adminlog.py): on_tick() runs once per
+        # loop pass (the service log's batched flush rides this thread
+        # rather than a thread of its own); on_issue(source, message, level)
+        # hears about failed and partial runs and the loop's own troubles.
+        self.on_tick = on_tick
+        self.on_issue = on_issue
         self.jobs = list(jobs)
         self.by_name = {j.name: j for j in self.jobs}
         self.clock = clock
@@ -310,6 +316,7 @@ class Scheduler:
             self.store.update_settings_section("scheduler", put)
         except Exception as e:  # unreadable settings.json, full disk...: memory keeps the result
             log("could not save the %s result: %s" % (name, getattr(e, "message", e)))
+            self._issue("scheduler", "could not save the %s result: %s" % (name, getattr(e, "message", e)))
 
     # -- running ----------------------------------------------------------
 
@@ -341,6 +348,8 @@ class Scheduler:
                   "started_at": iso(started_at), "finished_at": iso(self.clock()),
                   "duration_s": round(time.monotonic() - t0, 1)}
         self._record(name, started_at, result)
+        if status != "ok":
+            self._issue("job " + name, result["message"] or status, "error" if status == "failed" else "warning")
         return result
 
     def start_job(self, name, trigger="manual"):
@@ -367,6 +376,13 @@ class Scheduler:
         cfg = self.config()
         return [j.name for j in self.jobs if not self.running(j.name) and is_due(cfg[j.name], now, self.started)]
 
+    def _issue(self, source, message, level="error"):
+        if self.on_issue:
+            try:
+                self.on_issue(source, message, level)
+            except Exception as e:  # the record must never break a job
+                log("could not record an issue: %r" % (e,))
+
     def tick(self, now=None):
         """One scheduler pass: start every due job. Returns the names started."""
         started = []
@@ -381,6 +397,12 @@ class Scheduler:
                 self.tick()
             except Exception as e:  # the loop must outlive any surprise
                 log("tick failed: %r" % (e,))
+                self._issue("scheduler", "tick failed: %r" % (e,))
+            if self.on_tick:
+                try:
+                    self.on_tick()
+                except Exception as e:
+                    log("tick hook failed: %r" % (e,))
 
     def start(self):
         if self.thread and self.thread.is_alive():

@@ -13,6 +13,7 @@ import { el, fill, btn, toast, inkOn } from './util.js';
 import { api, state, rerender } from './state.js';
 import { modal } from './ui.js';
 import { jobsPanel } from './jobs.js';
+import { adminPanelButton } from './admin.js';
 import { backupPanel } from './transfer.js';
 import { accountPanel, adminPanel, breakGlassPanel } from './accounts.js';
 import { mobileMode, setMobileMode } from './layout.js';
@@ -238,6 +239,8 @@ export function openAppearance() {
     el('h4', { class: 'form-heading' }, 'Your account'),
     accountPanel(),
     state.me && state.me.accounts ? [el('h4', { class: 'form-heading' }, 'Accounts'), adminPanel()] : null,
+    el('h4', { class: 'form-heading' }, 'Admin'),
+    adminPanelButton(),
     breakGlassPanel() ? [el('h4', { class: 'form-heading' }, 'Shared password'), breakGlassPanel()] : null);
   modal('Settings', body, [{ label: 'Done', class: 'primary', onclick: () => true }], { noFocus: true });
 }

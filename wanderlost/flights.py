@@ -28,6 +28,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from . import adminlog
+
 AEROAPI_BASE = "https://aeroapi.flightaware.com/aeroapi"
 
 # Cost rails. At roughly $0.005 a lookup the free monthly allowance
@@ -607,10 +609,16 @@ class FlightAwareProvider:
         self.base = base
 
     def _get(self, path):
-        try:
-            return self.http_get(self.base + path, {"x-apikey": self.key, "Accept": "application/json"})
-        except OSError as e:
-            return None, str(e)
+        with adminlog.services.call("aeroapi", "flight lookup") as out:
+            try:
+                status, payload = self.http_get(self.base + path, {"x-apikey": self.key, "Accept": "application/json"})
+            except OSError as e:
+                out.update(ok=False, error=str(e))
+                return None, str(e)
+            out.update(status=status, ok=isinstance(status, int) and 200 <= status < 300)
+            if not out["ok"]:
+                out["error"] = "HTTP %s" % status
+            return status, payload
 
     def lookup(self, ident, date, now=None):
         d = _parse_date(date)

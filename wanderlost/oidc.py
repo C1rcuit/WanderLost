@@ -48,6 +48,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from . import adminlog
+
 DEFAULT_CLIENT_ID = "wanderlost"
 CALLBACK_PATH = "/oidc/callback"
 SCOPES = "openid profile email"
@@ -204,6 +206,10 @@ class Client:
     # -- HTTP --------------------------------------------------------------
 
     def _fetch(self, req, what):
+        with adminlog.services.call("oidc", what):
+            return self._fetch_once(req, what)
+
+    def _fetch_once(self, req, what):
         try:
             with self.opener.open(req, timeout=HTTP_TIMEOUT) as r:
                 body = r.read(MAX_RESPONSE + 1)
