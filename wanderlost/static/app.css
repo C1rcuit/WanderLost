@@ -273,6 +273,7 @@ body:has(> #app.home-page) { display: flex; flex-direction: column; height: 100v
 .cf-head-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .cf-head-row .cf-seg { flex: 1; min-width: 0; }
 .cf-add { flex: none; white-space: nowrap; }
+.cf-port { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
 .cf-seg { display: flex; border: 1px solid var(--border); border-radius: var(--radius-m); overflow: hidden; }
 .cf-seg-btn { flex: 1; font: inherit; font-weight: 600; font-size: .9rem; padding: 7px 8px; background: var(--surface);
   color: var(--text); border: 0; cursor: pointer; }

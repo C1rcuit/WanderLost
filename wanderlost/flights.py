@@ -178,6 +178,19 @@ class FlightStore:
             self.put(rec)
             return None
 
+    def create(self, rec):
+        """Write `rec` only when no file of its id exists at all (not even
+        one that does not parse): the flights import never replaces
+        anything. True when written."""
+        path = self._path(rec.get("id"))
+        if not path:
+            return False
+        with _LOCK:
+            if os.path.lexists(path):
+                return False
+            self.put(rec)
+            return True
+
     def delete(self, fid):
         path = self._path(fid)
         with _LOCK:

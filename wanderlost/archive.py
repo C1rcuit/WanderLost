@@ -31,6 +31,7 @@ the staging folder, so a bad archive leaves no partial trip behind.
 import datetime as _dt
 import json
 import os
+import re
 import secrets
 import shutil
 import stat
@@ -372,3 +373,177 @@ def _referenced(trip):
     for kind, obj, _, _ in iter_objects(trip):
         if kind in ("photo", "attachment") and obj.get("file"):
             yield obj["file"]
+
+
+# ---------------------------------------------------------------------------
+# Flights: the flight history's own export and import (owner, 2026-12-04)
+# ---------------------------------------------------------------------------
+#
+# A flights export holds, at the top of the archive:
+#
+#     manifest.json            {"app", "format", "version", "exported_at", "count"}
+#     flights/<id>.json        one tracked-flight record, in the store's format
+#
+# Only records ride along: no trips, no users, no flights/_usage.json. The
+# record's "owner" is left out (an account id of the exporting instance);
+# the import makes the importing account the owner of every record it adds.
+# Import vets the whole archive (check_entries, the same as trip import),
+# then reads and validates every record into memory under per-record and
+# total caps, and only then writes. A record whose id is already in the
+# store is skipped, never overwritten.
+
+FLIGHTS_FORMAT = "wanderlost-flights"
+FLIGHTS_VERSION = 1
+MAX_FLIGHT_JSON = 16 << 20    # bytes of one record file
+MAX_RATIO = 100               # the trip import's compression cap (security sweep F3)
+FLIGHT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")   # FlightStore._path's rule
+FLIGHT_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def flights_name(now=None):
+    return "wanderlost-flights-" + (now or _dt.datetime.now()).strftime("%Y-%m-%d") + ".zip"
+
+
+def flight_json_bytes(rec):
+    """A record as the store writes it (FlightStore.put), less its owner."""
+    data = {k: v for k, v in rec.items() if k != "owner"}
+    return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def write_flights_zip(records, out, now=None):
+    """Write the flights export of `records` (already filtered to what the
+    caller may see) to `out`."""
+    now = now or _dt.datetime.now().astimezone()
+    manifest = {"app": "Wanderlost", "format": FLIGHTS_FORMAT, "version": FLIGHTS_VERSION,
+                "exported_at": now.replace(microsecond=0).isoformat(), "count": len(records)}
+    with zipfile.ZipFile(out, "w", allowZip64=True, strict_timestamps=False) as zf:
+        _add_bytes(zf, "manifest.json", (json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
+        for rec in sorted(records, key=lambda r: r["id"]):
+            _add_bytes(zf, "flights/%s.json" % rec["id"], flight_json_bytes(rec))
+
+
+def _flights_root(files):
+    """The folder prefix holding manifest.json: () as exports are made, or
+    one top folder (an export unzipped and zipped again)."""
+    roots = [tuple(parts[:-1]) for _, parts in files if parts[-1] == "manifest.json" and len(parts) <= 2]
+    if len(roots) == 1:
+        return roots[0]
+    if roots:
+        _fail("the archive holds more than one manifest.json; import one flights export at a time")
+    if any(parts[-1] == "trip.json" for _, parts in files):
+        _fail("this is a trip export or a full backup, not a flights export: "
+              "import trips from the trips list")
+    _fail("no manifest.json in the archive: this is not a Wanderlost flights export")
+
+
+def _read_capped(zf, info, cap, budget):
+    """An entry's bytes, counting real bytes (not the declared size)."""
+    with zf.open(info) as f:
+        raw = f.read(cap + 1)
+    if len(raw) > cap:
+        _fail("%r in the archive is too large" % info.filename[:120], 413)
+    budget[0] -= len(raw)
+    if budget[0] < 0:
+        _fail("the archive unpacks to more than the import limit", 413)
+    return raw
+
+
+def check_flight_record(raw, stem):
+    """A parsed record, or None when it is not one the store could hold."""
+    try:
+        rec = json.loads(raw.decode("utf-8-sig"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(rec, dict):
+        return None
+    fid, ident, date = rec.get("id"), rec.get("ident"), rec.get("date")
+    if not all(isinstance(v, str) and v for v in (fid, ident, date)):
+        return None
+    # The store finds a record by its file name and reads it back only when
+    # the id inside matches (FlightStore.get).
+    if fid != stem or not FLIGHT_ID_RE.match(fid) or not FLIGHT_DATE_RE.match(date):
+        return None
+    for k in ("history", "events"):
+        if rec.get(k) is not None and not isinstance(rec[k], list):
+            return None
+    for k in ("snapshot", "trip"):
+        if rec.get(k) is not None and not isinstance(rec[k], dict):
+            return None
+    return rec
+
+
+def import_flights(fstore, zip_path, owner, max_total):
+    """Add the records of the flights export at zip_path to fstore, owned
+    by `owner`. Returns {"added", "skipped", "rejected", "ignored",
+    "added_ids"}: skipped are ids already in the store (never replaced),
+    rejected are record files that are not valid records, ignored are
+    entries that are not record files at all. Raises StoreError (4xx) for
+    a bad archive, before anything is written."""
+    try:
+        zf = zipfile.ZipFile(zip_path)
+    except (zipfile.BadZipFile, OSError):
+        _fail("the upload is not a ZIP archive")
+    try:
+        with zf:
+            files = check_entries(zf.infolist())
+            root = _flights_root(files)
+            n = len(root)
+            records, ignored, manifest_info = [], 0, None
+            for info, parts in files:
+                rel = parts[n:] if tuple(parts[:n]) == root else None
+                if rel == ["manifest.json"]:
+                    manifest_info = info
+                elif rel and len(rel) == 2 and rel[0] == "flights" and rel[1].endswith(".json") \
+                        and not rel[1].startswith("_"):
+                    records.append((info, rel[1][:-5]))
+                else:
+                    ignored += 1   # __MACOSX/, _usage.json, stray notes: not records
+            declared = sum(i.file_size for i, _ in records) + manifest_info.file_size
+            for info in [manifest_info] + [i for i, _ in records]:
+                if info.compress_size and info.file_size > MAX_RATIO * info.compress_size:
+                    _fail("a file in the archive is compressed more than %d to 1, "
+                          "which no real flights export does" % MAX_RATIO, 413)
+                if info.file_size > MAX_FLIGHT_JSON:
+                    _fail("%r in the archive is too large" % info.filename[:120], 413)
+            if declared > max_total:
+                _fail("the archive unpacks to %.0f MB, more than the import limit of %.0f MB"
+                      % (declared / 1048576, max_total / 1048576), 413)
+            budget = [max_total]
+            try:
+                manifest = json.loads(_read_capped(zf, manifest_info, 1 << 20, budget).decode("utf-8-sig"))
+            except (ValueError, UnicodeDecodeError):
+                manifest = None
+            if not isinstance(manifest, dict) or manifest.get("format") != FLIGHTS_FORMAT:
+                _fail("manifest.json does not describe a Wanderlost flights export")
+            version = manifest.get("version")
+            if not isinstance(version, int) or isinstance(version, bool) or version > FLIGHTS_VERSION:
+                _fail("this flights export is format version %r; this Wanderlost reads version %d or older"
+                      % (version, FLIGHTS_VERSION))
+            valid, rejected = [], 0
+            for info, stem in records:
+                rec = check_flight_record(_read_capped(zf, info, MAX_FLIGHT_JSON, budget), stem)
+                if rec is None:
+                    rejected += 1
+                else:
+                    valid.append(rec)
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, EOFError, NotImplementedError) as e:
+        _fail("the archive is damaged or uses an unsupported feature: %s" % e)
+    except RuntimeError as e:  # zipfile: encrypted member, etc.
+        _fail("the archive could not be read: %s" % e)
+
+    if valid and shutil.disk_usage(fstore.dir).free - declared < 512 * 1048576:
+        _fail("not enough free disk space to import this archive safely", 507)
+    added_ids, skipped = [], 0
+    try:
+        for rec in valid:
+            rec["owner"] = owner
+            if fstore.create(rec):   # under the store's lock: never replaces any file
+                added_ids.append(rec["id"])
+            else:
+                skipped += 1
+    except BaseException:
+        for fid in added_ids:   # a disk error part way: take back what this import wrote
+            fstore.delete(fid)
+        raise
+    return {"added": len(added_ids), "skipped": skipped, "rejected": rejected,
+            "ignored": ignored, "added_ids": added_ids}

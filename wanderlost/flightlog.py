@@ -203,10 +203,12 @@ def gather(store, fstore, can_see=None, can_see_record=None):
         if rec["id"] in entries:
             _attach(entries[rec["id"]], rec)
             continue
-        link = rec.get("trip") or {}
-        if link.get("slug") and not seen(link["slug"]):
-            continue
-        if can_see_record is not None and not can_see_record(rec):
+        # can_see_record (the server's flight_visible) carries the trip rule
+        # itself, and also covers an imported record whose trip is not here.
+        if can_see_record is not None:
+            if not can_see_record(rec):
+                continue
+        elif (rec.get("trip") or {}).get("slug") and not seen(rec["trip"]["slug"]):
             continue
         e = _blank(rec["id"])
         _attach(e, rec)

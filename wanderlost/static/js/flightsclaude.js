@@ -31,6 +31,10 @@
  * lookup when the date is inside the live window and otherwise keeps the
  * times typed here. Trip flights still arrive by themselves.
  *
+ * "Export flights" downloads the flight history this account can see as a
+ * ZIP (GET /api/flights/export); "Import flights" reads one back (POST
+ * /api/flights/import): records already here are skipped, never replaced.
+ *
  * Routes: #/flights (upcoming), #/flights/past (previous),
  *         #/flights/flight/<key> (detail); #/flights/claude/... also routes here. */
 
@@ -46,7 +50,7 @@ import {
   flightStatus, currentFlight, flightMinutes, sheetSide,
 } from './flightsclaudelogic.js';
 import { bottomSheet, isPhone } from './sheet.js';
-import { modal, form } from './ui.js';
+import { modal, form, pickFiles } from './ui.js';
 
 const L = window.L;
 const CHOICE_KEY = 'wl-flights-basemap';
@@ -311,6 +315,44 @@ function addFlightDialog(today, done) {
   ]);
 }
 
+/* -- the flight history as a ZIP ------------------------------------------ */
+
+let importingFlights = false;
+
+/** Pick a flights export, upload it, report what it added; `done(which)` redraws. */
+async function importFlights(button, done) {
+  if (importingFlights) return;
+  const [file] = await pickFiles('.zip,application/zip');
+  if (!file) return;
+  const limit = state.config && state.config.max_import;
+  if (limit && file.size > limit) { toast(file.name + ' is larger than the import limit', true); return; }
+  importingFlights = true;
+  button.disabled = true;
+  button.textContent = 'Importing…';
+  try {
+    const r = await api('POST', '/flights/import', file);
+    const parts = [r.added + ' added', r.skipped + ' skipped as already here'];
+    if (r.rejected) parts.push(r.rejected + ' rejected as invalid');
+    toast('Flights import: ' + parts.join(', '), r.rejected > 0);
+    if (r.added) done();
+  } catch (e) {
+    toast('Import failed: ' + e.message, true);
+  } finally {
+    importingFlights = false;
+    if (button.isConnected) { button.disabled = false; button.textContent = 'Import flights…'; }
+  }
+}
+
+function portabilityRow(done) {
+  const imp = el('button', { type: 'button', class: 'btn small',
+    title: 'Add flights from a ZIP made by Export flights. A flight already here is never replaced.' }, 'Import flights…');
+  imp.addEventListener('click', () => importFlights(imp, done));
+  return el('div', { class: 'cf-port' },
+    el('a', { class: 'btn small', href: '/api/flights/export', download: '',
+      title: 'Download every flight you can see, with its tracked history, as one ZIP' }, 'Export flights'),
+    imp);
+}
+
 function addFlightButton(today, done, cls) {
   return el('button', { type: 'button', class: 'btn small ' + cls, onclick: () => addFlightDialog(today, done) }, 'Add a flight');
 }
@@ -355,7 +397,7 @@ async function showList(which) {
         addFlightButton(data.today, reload, 'cf-add cf-add-wide')),
       data.configured ? null : el('p', { class: 'muted small' },
         'Live status is off on this server, so gates, delays and aircraft are not shown. Booked times, miles and stats work without it.'),
-      list, note),
+      list, note, portabilityRow(() => reload(st.which))),
     figureTiles(data));
 
   function drawList() {

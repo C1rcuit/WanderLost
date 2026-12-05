@@ -320,10 +320,12 @@ class SharedLookupRuleTests(unittest.TestCase):
         self.assertNotIn("aeroapi", js.lower())
         self.assertNotIn("flightaware.com", js.lower())
         self.assertIn("api('POST', '/flights/' + encodeURIComponent(e.tracked_id) + '/refresh')", js)
-        # The two writes: that refresh, and adding a flight by hand (which
-        # spends lookups only through the server's shared path).
+        # The three writes: that refresh, adding a flight by hand (which
+        # spends lookups only through the server's shared path), and the
+        # flights ZIP import (2026-12-04; it makes no lookups at all).
         self.assertIn("api('POST', '/flights', payload)", js)
-        self.assertEqual(js.count("api('POST'"), 2)
+        self.assertIn("api('POST', '/flights/import', file)", js)
+        self.assertEqual(js.count("api('POST'"), 3)
         self.assertIn("api('GET', '/flightlog')", js)
         # Upcoming / Previous: a two-button switch over the globe (owner, Dec 4;
         # it replaced the earlier dropdown), its state in aria-pressed.

@@ -1517,6 +1517,19 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST":
                 return self.add_flight(fstore, now, stamp)
             raise StoreError(405, "method not allowed")
+        if parts == ["export"]:
+            # The flight history the caller may see (the GET above's rule),
+            # streamed to the client: nothing is written under DATA_DIR.
+            if method != "GET":
+                raise StoreError(405, "method not allowed")
+            flights.sync_from_trips(app.store, fstore, now=stamp)
+            visible = [r for r in fstore.list() if self.flight_visible(r)]
+            return self.send_stream("application/zip", archive.flights_name(now),
+                                    lambda out: archive.write_flights_zip(visible, out, now))
+        if parts == ["import"]:
+            if method != "POST":
+                raise StoreError(405, "method not allowed")
+            return self.import_flights(fstore)
         if len(parts) == 1 and method == "DELETE":
             self.require_admin()
             if not fstore.delete(parts[0]):
@@ -1538,11 +1551,18 @@ class Handler(BaseHTTPRequestHandler):
         """Who sees a tracked flight: one that belongs to a trip, whoever may
         open that trip; one added by hand, the account that added it (and
         admins, who see every trip too). Hand-added records from before
-        accounts owned them carry no owner and show to everyone, as before."""
+        accounts owned them carry no owner and show to everyone, as before.
+        A trip flight brought in by the flights import keeps its trip link
+        and has the importer as owner: while that trip is not on this
+        instance, the owner rule applies to it instead."""
         link = rec.get("trip") or {}
-        if link.get("slug"):
-            return self.can_see(link["slug"])
         owner = rec.get("owner")
+        if link.get("slug"):
+            try:
+                return self.trip_role(link["slug"]) is not None
+            except StoreError:   # no such trip here
+                if not owner:
+                    return False   # a deleted trip's flight stays hidden, as before
         return not owner or owner == self.principal.id or self.principal.is_admin
 
     def add_flight(self, fstore, now, stamp):
@@ -1891,6 +1911,26 @@ class Handler(BaseHTTPRequestHandler):
         self.claim(result["slug"], "import")
         trip = store.load(result["slug"])
         self.send_json(201, {"trip": trip, "result": result})
+
+    def import_flights(self, fstore):
+        """POST /api/flights/import: the raw bytes of a flights export (see
+        archive.import_flights), spooled like a trip import and then
+        removed. Records already in the store are skipped, never replaced;
+        the rest belong to the caller."""
+        limit = self.app.config.max_import
+        fd, tmp = tempfile.mkstemp(prefix=".import-upload-", suffix=".zip", dir=self.app.store.root)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                if not self.read_body_to(f, limit):
+                    raise StoreError(400, "empty file")
+            result = archive.import_flights(fstore, tmp, self.principal.id, limit)
+        finally:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+        result.pop("added_ids", None)
+        self.send_json(200, result)
 
     # -- photo fetching -----------------------------------------------------
 

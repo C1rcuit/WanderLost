@@ -823,6 +823,18 @@ both are present) may be edited by hand or through `PATCH /api/jobs/<name>`. `la
   `images/`, `attachments/`), copied as they are on disk. `.trash/`, `.bak` files and temporary
   files are left out. To restore, unzip it and point `DATA_DIR` at the folder (or copy its
   contents into an empty data directory). A full backup cannot be imported as a trip.
+- **Flights export** (`GET /api/flights/export`, *Export flights* on the Flights screen) is
+  named `wanderlost-flights-<YYYY-MM-DD>.zip` and holds `manifest.json` (`app`, `format`
+  `"wanderlost-flights"`, `version`, `exported_at`, `count`) and `flights/<id>.json`, one per
+  tracked-flight record the account can see (the `GET /api/flights` rule), in the store's own
+  format less its `owner`. No trips, users or `_usage.json`.
+- **Flights import** (`POST /api/flights/import`, *Import flights…*) takes such a ZIP. The
+  archive gets the trip import's entry checks, the 100:1 compression cap, a per-record size cap
+  and the `MAX_IMPORT_MB` total, and every record is read and validated (it parses; `id`,
+  `ident`, `date` present; `id` matches its file name) before anything is written. A record
+  whose id is already in the store is skipped, never replaced; the rest are written owned by the
+  importing account. A trip flight keeps its trip link; while that trip is not on this instance
+  the record shows to its owner. The answer is `{"added", "skipped", "rejected", "ignored"}`.
 - Downloads are streamed (chunked transfer encoding) and uploads are spooled to a temporary
   file in the data directory, so neither is held in memory. They pass the same password,
   token and `X-Wanderlost` checks as the rest of the API.
@@ -1131,6 +1143,8 @@ send.
 | `GET /api/trips/<slug>/export` | | The trip as a ZIP download (streamed). See [Export, import and backup](#export-import-and-backup) |
 | `POST /api/import` | raw ZIP bytes | Add a trip from a trip ZIP. 201 with `{"trip", "result"}`, `result` being `{"slug", "name", "requested_slug", "renamed", "files", "skipped", "missing"}` (`missing`: files `trip.json` names that the archive lacked). 400 with `error` for a refused archive, 413 over `MAX_IMPORT_MB`; nothing is written either way |
 | `GET /api/backup` | | The whole data directory as a dated ZIP download (streamed) |
+| `GET /api/flights/export` | | The flight history the account can see as a dated ZIP download (streamed) |
+| `POST /api/flights/import` | raw ZIP bytes | Add flights from a flights export. 200 with `{"added", "skipped", "rejected", "ignored"}`; 400 / 413 with `error` for a refused archive, nothing written |
 | `POST /api/sample` | | Add the fictional sample trip |
 | `GET /api/search?q=…` | | Search every trip (2 to 200 characters; case and accents ignored). Returns `{"query", "total", "truncated", "skipped", "trips": [{"slug", "name", "start_date", "end_date", "count", "hits": [hit…]}]}`, trips in the trips list's order and hits in page order, at most 200 hits in all (`truncated` when there were more; `count` is the trip's full number). A hit is `{"kind"` (`trip`, `day`, `entry`, `flight` or `reservation`), `"id", "title", "day_id", "day_index", "date", "entry_id", "field", "fields", "snippet", "match": [start, end]}`: `day_id` is null for ideas and for flights and reservations, `entry_id` is set for entries only, `field` is the matched field the `snippet` comes from (`match` marks the match in it) and `fields` lists every field that matched. `skipped` lists trips whose `trip.json` could not be read. 400 for a query that is too short or too long |
 | `GET /api/trips/<slug>/calendar.ics` | | The trip as an iCalendar download (`text/calendar`), see *Add to calendar* |
