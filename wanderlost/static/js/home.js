@@ -26,9 +26,8 @@
  * Home (no prompt can appear). A refusal or a missing API is said once, in
  * one line, and nothing else changes. Leaving Home stops the watch. */
 
-import { el, fill, fmtDate, fmtRange, hasCoords, $, PALETTE, svgIcon, toast } from './util.js';
+import { el, fill, fmtDate, fmtRange, hasCoords, $, PALETTE, svgIcon, toast, loadLeaflet } from './util.js';
 import { state, api } from './state.js';
-import { teardownMap } from './map.js';
 import { localToday } from './stats.js';
 import { isDark } from './theme.js';
 import { basemapList, pickBasemap, readChoice, saveChoice, tileLayer } from './basemaps.js';
@@ -37,7 +36,8 @@ import {
   currentTrip, nextStop, laterDayWhen, tripTiles, flightTiles, tripDay, stopLead, directionsFrom, locationLine,
 } from './homelogic.js';
 
-const L = window.L;
+// Leaflet is the global L, loaded on demand (loadLeaflet() in util.js): read it
+// when used, never captured at import, when it may not be there yet.
 const CHOICE_KEY = 'wl-home-basemap';
 const FOLD_KEY = 'wl-home-folded';
 
@@ -359,7 +359,11 @@ function drawHomeMap(trips) {
       if (seq !== homeSeq || homeMap) return;
       node.replaceChildren(); // whatever a failed globe left behind
       node.className = 'home-map';
-      done(flatFace(node, trips));
+      // Leaflet is loaded only for this fallback (perf pass, Dec 4)
+      loadLeaflet().catch(() => null).then(() => {
+        if (seq !== homeSeq || homeMap || !node.isConnected) return;
+        done(flatFace(node, trips));
+      });
     });
 }
 
@@ -437,12 +441,17 @@ function globeFace(G, g, trips) {
  *  tiles do not wrap and the view cannot pan off the edge, so the world is
  *  never repeated. It still frames every pin, as Home did before the globe. */
 function flatFace(node, trips) {
+  const L = window.L;
   if (!L) {
     fill(node, el('p', { class: 'muted pad home-map-note' }, 'The map library did not load.'));
     return { setBasemap() {}, ring() {}, you() {}, frame() {}, centre() {}, remove() {} };
   }
-  const map = L.map(node, { zoomControl: false, worldCopyJump: false, minZoom: 1,
+  // preferCanvas: the trip pins (circle markers) share one canvas instead of
+  // one SVG node each (perf pass, Dec 4). The ring and the accuracy circle
+  // keep SVG: app.css styles them by class, which a canvas cannot carry.
+  const map = L.map(node, { zoomControl: false, worldCopyJump: false, minZoom: 1, preferCanvas: true,
     maxBounds: [[-90, -180], [90, 180]], maxBoundsViscosity: 1 }).setView([20, 0], 2);
+  const svg = L.svg();
   const layers = {}, named = {};
   let switching = false;  // true while the code (not the user) changes the basemap
   for (const b of basemapList(state.config)) {
@@ -484,12 +493,12 @@ function flatFace(node, trips) {
     },
     ring(e) {
       if (ring) { ring.remove(); ring = null; }
-      if (e) ring = L.circleMarker([e.lat, e.lng], { radius: 11, weight: 3, fill: false, interactive: false, className: 'home-next-ring' }).addTo(map);
+      if (e) ring = L.circleMarker([e.lat, e.lng], { radius: 11, weight: 3, fill: false, interactive: false, className: 'home-next-ring', renderer: svg }).addTo(map);
     },
     you(here, metres) {
       const at = [here.lat, here.lng];
       if (!you) {
-        accuracy = L.circle(at, { radius: metres, weight: 1, interactive: false, className: 'home-you-accuracy' }).addTo(map);
+        accuracy = L.circle(at, { radius: metres, weight: 1, interactive: false, className: 'home-you-accuracy', renderer: svg }).addTo(map);
         you = L.marker(at, { keyboard: false, zIndexOffset: 10000, title: 'You are here',
           icon: L.divIcon({ className: 'home-you', html: '<span class="home-you-dot"></span>', iconSize: [18, 18], iconAnchor: [9, 9] }) })
           .addTo(map);
@@ -543,7 +552,8 @@ function tileBar(tiles, first) {
 /* -- the view --------------------------------------------------------------- */
 
 export async function showHome() {
-  teardownMap();
+  // a trip map left behind: map.js is loaded if one exists (it is not part of this view)
+  if (state.map) import('./map.js').then((m) => m.teardownMap());
   teardownHome();
   state.trip = null; state.slug = null;
   $('#crumb').textContent = '';

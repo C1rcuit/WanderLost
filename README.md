@@ -200,9 +200,13 @@ data. Review it yourself first, and keep backups of anything it holds.
 
 - **Install as an app.** Wanderlost is a Progressive Web App: browsers that support it offer
   *Install* / *Add to Home Screen*, which opens it in its own window with the compass-pin icon.
-  A service worker keeps the app shell (the page, scripts, styles, icons and Leaflet) so the app
-  opens quickly and still opens offline. Trip data, photos and documents are never cached: they
-  always come from the server, so offline the trips cannot be read. When Wanderlost is updated,
+  A service worker keeps the app shell (the page, its start scripts, styles and icons; under
+  200 KB) so the app opens quickly and still opens offline; other scripts are kept once used.
+  The page itself always comes from the server when it answers, so an update reaches an
+  installed app on its next launch. For offline reading it also keeps the last copy of the trips
+  list, the trips you opened, settings and flights (never a search, a live update or your
+  sign-in details), and up to 150 photos you viewed (never documents). Signing out empties
+  those two caches, as does a session that has ended. When Wanderlost is updated,
   the worker replaces its cache with the new files and the page asks for a reload. Browsers only
   allow service workers over HTTPS or on `localhost`, so on a plain-HTTP LAN address the app
   works as before, without install or offline start.
@@ -1279,6 +1283,22 @@ layouts and the view options), `viewport.js` (which pins are in the map's view, 
 `pwa.js` (registers the service worker). `boot.js` is a small classic script in `<head>` that settles the theme
 before the first paint. `static/sw.js` is the service worker (served at `/sw.js`) and
 `static/manifest.json` the web app manifest.
+
+**Loading and caching.** `main.js` imports each mode's module (Home, Trips, a trip, Flights)
+when it is first opened, and Leaflet is fetched only by the map views (`loadLeaflet()` in
+`util.js`). `assets.py` keeps `static/` in memory (re-read within a second of a change), with
+a strong ETag and a gzip copy (level 6) of every text file. Each file also has a fingerprinted
+URL, `/static/v/<digest of its directory>/<path>`, served `Cache-Control: public,
+max-age=31536000, immutable`; the page's links and its `<meta name="wl-assets">` map use them,
+and relative imports keep working because a whole directory shares one digest. An old digest
+gets the current file with `no-cache`, never a 404. Plain `/static/` URLs, `/` (`private,
+no-cache`) and photos are revalidated with their ETag, a 304 when unchanged. JSON answers are
+gzipped when the client accepts it, except `/api/me`, which carries the CSRF token.
+`prefetch.js` fetches a view's modules (and a trip's JSON) when a pointer rests on a link
+for 65 ms or a finger touches it: only the read-only views on its allowlist, never a link with
+a query string, an action word (sign-out, delete, edit, admin, settings, …) or inside an
+element with class `no-prefetch`, and never with Save-Data on or on 2G. Its requests carry
+`X-Purpose: prefetch` (the browser's own carry `Sec-Purpose`) and the server logs them.
 
 `app.css` is built on design tokens (CSS custom properties on `<html>`). A palette sets the base
 tokens (`--bg`, `--surface`, `--surface-2`, `--text`, `--muted`, `--accent`, `--accent-ink`,

@@ -44,10 +44,10 @@ class VendoredMapLibreTests(unittest.TestCase):
             self.assertIn("maplibre-gl-worker.mjs", f.read())
 
     def test_carve_out_rule(self):
-        for name in BUNDLE:
-            self.assertTrue(server.SW_SKIP.search("vendor/maplibre/" + name), name)
-        for rel in ("js/globe.js", "js/globelogic.js", "vendor/leaflet/leaflet.js", "app.css"):
-            self.assertFalse(server.SW_SKIP.search(rel), rel)
+        # The worker precaches the shell only (perf pass, Dec 4): never MapLibre.
+        _, files = server.static_manifest()
+        self.assertEqual([r for r in files if "maplibre" in r], [])
+        self.assertIn("app.css", files)
 
 
 class ServedTests(Base):
@@ -67,9 +67,9 @@ class ServedTests(Base):
         self.assertEqual(s, 200)
         pre = json.loads(re.search(r"const PRECACHE = (\[.*?\]);", body.decode()).group(1))
         self.assertEqual([p for p in pre if "maplibre" in p], [])
-        # The small globe modules are app files like any other.
-        self.assertIn("/static/js/globe.js", pre)
-        self.assertIn("/static/js/globelogic.js", pre)
+        # The globe modules load with their page, not with the shell (perf
+        # pass, Dec 4): the worker keeps them on first use.
+        self.assertEqual([p for p in pre if "globe" in p], [])
 
     def test_csp_unchanged_for_the_globe(self):
         """MapLibre runs under the existing policy: same-origin module and
@@ -121,7 +121,7 @@ class LazyLoadTests(unittest.TestCase):
                     self.assertNotIn("globe", target, name)
                 self.assertNotIn("maplibre", target, name)
         globe = read("js", "globe.js")
-        self.assertIn("import('../vendor/maplibre/maplibre-gl.mjs')", globe)
+        self.assertIn("import(assetUrl('vendor/maplibre/maplibre-gl.mjs'))", globe)  # its fingerprinted URL
         for name in ("home.js", "flightsclaude.js"):
             self.assertIn("import('./globe.js')", read("js", name), name)
         # Nothing else asks for the bundle.
@@ -131,7 +131,7 @@ class LazyLoadTests(unittest.TestCase):
 
     def test_css_loaded_with_the_library(self):
         globe = read("js", "globe.js")
-        self.assertIn("VENDOR + 'maplibre-gl.css'", globe)
+        self.assertIn("assetUrl('vendor/maplibre/maplibre-gl.css')", globe)
         self.assertNotIn("maplibre", read("app.css").split("/* The globes (globe.js")[0])
 
 

@@ -336,8 +336,10 @@ class SharedLookupRuleTests(unittest.TestCase):
 
     def test_route_and_scheduler_untouched(self):
         main = read(JS, "main.js")
-        self.assertIn("import { showFlightsClaude, teardownFlightsClaude } from './flightsclaude.js';", main)
-        self.assertIn("showFlightsClaude(location.hash", main)
+        # loaded on demand (perf pass, Dec 4)
+        self.assertIn("flights: () => import('./flightsclaude.js')", main)
+        self.assertIn("mod.showFlightsClaude(sub)", main)
+        self.assertIn("mods.flights.teardownFlightsClaude()", main)
         self.assertNotIn("from './flights.js'", main)
         server = read(PKG, "server.py")
         self.assertEqual(server.count("scheduler.Job(\"flight"), 1)      # still exactly one flight job

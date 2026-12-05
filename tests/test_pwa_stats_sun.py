@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import unittest
 
-from wanderlost import server
+from wanderlost import assets, server
 
 from tests.test_app import Base, Server
 
@@ -49,10 +49,13 @@ class ManifestAndWorkerTests(Base):
         version = re.search(r"const CACHE = '(wl-[0-9a-f]{16})';", text).group(1)
         pre = json.loads(re.search(r"const PRECACHE = (\[.*?\]);", text).group(1))
         self.assertEqual(pre[0], "/")
-        for must in ("/static/app.css", "/static/js/main.js", "/static/js/pwa.js", "/static/vendor/leaflet/leaflet.js",
-                     "/static/vendor/leaflet/leaflet.css",
+        # The shell only, at fingerprinted URLs (perf pass, Dec 4); Leaflet
+        # and the route modules are kept by the worker on first use.
+        plain = [re.sub(r"^/static/v/[0-9a-f]{12}/", "/static/", p) for p in pre]
+        for must in ("/static/app.css", "/static/js/main.js", "/static/js/pwa.js",
                      "/static/manifest.json", "/static/icon-192.png"):
-            self.assertIn(must, pre)
+            self.assertIn(must, plain)
+        self.assertEqual([p for p in plain if "/vendor/" in p], [])
         for path in pre:
             self.assertFalse(path.startswith(("/api/", "/files/")), path)
             self.assertNotIn("LICENSE", path)
@@ -72,6 +75,8 @@ class ManifestAndWorkerTests(Base):
             copy = os.path.join(tmp, "static")
             shutil.copytree(STATIC, copy)
             server.STATIC_DIR = copy
+            self.addCleanup(setattr, assets, "CHECK_EVERY", assets.CHECK_EVERY)
+            assets.CHECK_EVERY = 0  # look at the files on every call
             v1, files = server.static_manifest()
             self.assertEqual(server.static_manifest()[0], v1)
             with open(os.path.join(copy, "js", "util.js"), "a") as f:
@@ -85,7 +90,7 @@ class ManifestAndWorkerTests(Base):
 
     def test_index_links_the_shell(self):
         s, body, _ = self.get("/")
-        page = body.decode()
+        page = re.sub(r"/static/v/[0-9a-f]{12}/", "/static/", body.decode())  # fingerprinted URLs
         self.assertIn('<link rel="manifest" href="/static/manifest.json">', page)
         self.assertIn('<script type="module" src="/static/js/pwa.js"></script>', page)
         self.assertIn('id="search-q"', page)
@@ -121,9 +126,10 @@ class FrontEndTests(unittest.TestCase):
         return r.stdout
 
     def test_worker_routes(self):
-        """The worker answers the shell and static files, and never touches
-        /api/ or /files/ (trip data is never cached), non-GET requests or
-        other origins."""
+        """The worker answers the shell, static files, the API's plain reads
+        and photos (perf pass, Dec 4; see sw.js), and never touches the
+        sign-in pages, /api/me, event streams, documents, non-GET requests
+        or other origins."""
         self.check("""
 const src = imports.gi.GLib.file_get_contents('%s')[1];
 const text = new TextDecoder().decode(src);
@@ -132,14 +138,15 @@ globalThis.self = { location: { origin: 'https://wl.example' }, addEventListener
 (0, eval)(text);
 const s = self.wlStrategy;
 const want = { '/': 'shell', '/index.html': 'shell', '/static/app.css': 'static', '/static/vendor/leaflet/leaflet.js': 'static',
-  '/static/icon-192.png': 'static', '/api/trips': null, '/api/trips/x/calendar.ics': null, '/files/x/images/a.jpg': null,
-  '/login': null, '/sw.js': null, '/api/search': null };
+  '/static/icon-192.png': 'static', '/static/v/0123456789ab/app.css': 'immutable', '/api/trips': 'api',
+  '/api/trips/x/calendar.ics': null, '/files/x/images/a.jpg': 'photo', '/files/x/docs/a.pdf': null,
+  '/login': null, '/sw.js': null, '/api/search': null, '/api/me': null, '/api/trips/x/events': null };
 for (const [p, w] of Object.entries(want)) if (s(p) !== w) throw new Error(p + ': ' + s(p));
 for (const t of ['install', 'activate', 'fetch']) if (typeof listeners[t] !== 'function') throw new Error('no ' + t);
 let answered = 0;
 const ev = (url, method) => ({ request: { url, method: method || 'GET' }, respondWith: () => { answered++; }, waitUntil: () => {} });
 globalThis.URL = globalThis.URL || class { constructor(u) { const m = /^(https?:\\/\\/[^/]+)(\\/[^?#]*)/.exec(u); this.origin = m[1]; this.pathname = m[2]; } };
-for (const u of ['https://wl.example/api/trips', 'https://wl.example/api/trips/a', 'https://wl.example/files/a/images/b.jpg',
+for (const u of ['https://wl.example/api/me', 'https://wl.example/api/trips/a/events', 'https://wl.example/files/a/docs/b.pdf',
                  'https://tiles.example/1/2/3.png', 'https://wl.example/login']) listeners.fetch(ev(u));
 listeners.fetch(ev('https://wl.example/static/app.css', 'POST'));
 if (answered) throw new Error('answered ' + answered + ' request(s) it must leave alone');

@@ -88,7 +88,7 @@ function tripSection(sec, isFolded) {
 
 function tripCard(t) {
   const cover = t.cover
-    ? el('img', { class: 'card-cover', alt: '', loading: 'lazy',
+    ? el('img', { class: 'card-cover', alt: '', loading: 'lazy', decoding: 'async',
         src: '/files/' + encodeURIComponent(t.slug) + '/' + t.cover.split('/').map(encodeURIComponent).join('/') })
     : el('div', { class: 'card-cover placeholder' });
   return el('a', { class: 'trip-card' + (t.error ? ' broken' : ''), href: '#/trip/' + encodeURIComponent(t.slug) },

@@ -38,9 +38,8 @@
  * Routes: #/flights (upcoming), #/flights/past (previous),
  *         #/flights/flight/<key> (detail); #/flights/claude/... also routes here. */
 
-import { el, fill, $, toast } from './util.js';
+import { el, fill, $, toast, loadLeaflet } from './util.js';
 import { state, api } from './state.js';
-import { teardownMap } from './map.js';
 import { tile } from './home.js';
 import { isDark } from './theme.js';
 import { pickBasemap, readChoice, saveChoice } from './basemaps.js';
@@ -52,7 +51,8 @@ import {
 import { bottomSheet, isPhone } from './sheet.js';
 import { modal, form, pickFiles } from './ui.js';
 
-const L = window.L;
+// Leaflet is the global L, loaded on demand (loadLeaflet() in util.js): read it
+// when used, never captured at import, when it may not be there yet.
 const CHOICE_KEY = 'wl-flights-basemap';
 let detailMap = null;
 let globe = null;   // the list page's globe (a globe.js handle) while it is shown
@@ -709,8 +709,9 @@ function eventsBlock(d, ap) {
 
 function drawRouteMap(node, d) {
   teardownFlightsClaude();
+  const L = window.L;
   if (!L || !d.path) return;
-  detailMap = L.map(node, { worldCopyJump: true, zoomControl: false, attributionControl: true, scrollWheelZoom: false });
+  detailMap = L.map(node, { worldCopyJump: true, zoomControl: false, attributionControl: true, scrollWheelZoom: false, preferCanvas: true });
   L.tileLayer(tileUrl(), { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(detailMap);
   L.polyline(d.path, { color: '#2f6fb0', weight: 3 }).addTo(detailMap);
   const ends = [d.path[0], d.path[d.path.length - 1]];
@@ -771,14 +772,16 @@ async function showDetail(body, key) {
         bookedParts(e.depart_local) ? el('div', { class: 'small muted' }, 'Booked: departs ' + (bookedParts(e.depart_local).time || '—')
           + (bookedParts(e.arrive_local) ? ', arrives ' + (bookedParts(e.arrive_local).time || '—') : '') + ' (local times)') : null)
         : (e.manual ? el('div', { class: 'card cf-panel' }, el('h3', {}, 'Booking'), el('p', { class: 'muted' }, 'Added by hand — not on a trip.')) : null)));
-  if (mapNode) drawRouteMap(mapNode, d);
+  // Leaflet is fetched for this map only (perf pass, Dec 4)
+  if (mapNode) loadLeaflet().then(() => { if (mapNode.isConnected) drawRouteMap(mapNode, d); }, () => {});
 }
 
 /* -- entry point --------------------------------------------------------- */
 
 /** rest: '' | 'past' | 'flight/<encoded key>' */
 export function showFlightsClaude(rest) {
-  teardownMap();
+  // a trip map left behind: map.js is loaded if one exists (it is not part of this view)
+  if (state.map) import('./map.js').then((m) => m.teardownMap());
   teardownFlightsClaude();
   state.trip = null; state.slug = null;
   $('#crumb').textContent = 'Flights';

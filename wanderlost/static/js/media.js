@@ -20,7 +20,7 @@ export function previewAttachment(att) {
   const url = fileUrl(att.file);
   let body;
   if (/^image\//.test(att.type) || /\.(jpe?g|png)$/i.test(att.file)) {
-    body = el('img', { class: 'preview-img', src: url, alt: att.name });
+    body = el('img', { class: 'preview-img', src: url, alt: att.name, decoding: 'async' });
   } else if (att.type === 'application/pdf' || /\.pdf$/i.test(att.file)) {
     body = el('iframe', { class: 'preview-frame', src: url, title: att.name });
   } else {
@@ -66,7 +66,7 @@ export function photoThumbs(photos) {
   const more = photos.length - n;
   return el('div', { class: 'thumbs' }, photos.slice(0, n).map((p, i) =>
     el('button', { type: 'button', class: 'thumb-btn', title: p.caption || 'Open photo', onclick: open(i) },
-      el('img', { class: 'thumb', src: fileUrl(p.file), alt: p.caption || 'Photo', loading: 'lazy' }))),
+      el('img', { class: 'thumb', src: fileUrl(p.file), alt: p.caption || 'Photo', loading: 'lazy', decoding: 'async', width: 72, height: 54 }))),
   more ? el('button', { type: 'button', class: 'thumb-btn', title: 'Show all ' + photos.length + ' photos',
     'aria-label': more + ' more photos', onclick: open(n) }, el('span', { class: 'thumb more' }, '+' + more)) : null);
 }
@@ -94,7 +94,7 @@ export function filesPanel(ownerId, kind) {
           toast('Saved');
         });
         const thumb = isPhotos
-          ? el('img', { class: 'thumb', src: fileUrl(it.file), alt: it.caption || 'Photo', onclick: () => gallery(list(), idx) })
+          ? el('img', { class: 'thumb', src: fileUrl(it.file), alt: it.caption || 'Photo', loading: 'lazy', decoding: 'async', width: 72, height: 54, onclick: () => gallery(list(), idx) })
           : el('button', { type: 'button', class: 'doc-icon', onclick: () => previewAttachment(it), title: 'Preview' }, docLabel(it));
         return el('div', { class: 'file-row' }, thumb, nameInput,
           isPhotos ? sourceLink(it) : el('span', { class: 'muted small' }, fmtSize(it.size)),

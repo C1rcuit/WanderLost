@@ -13,7 +13,7 @@
  * default fetch() path would need those hosts in connect-src as well. Its
  * worker is a same-origin module, covered by script-src 'self'. */
 
-import { el, svgIcon } from './util.js';
+import { el, svgIcon, assetUrl } from './util.js';
 import { basemapList } from './basemaps.js';
 import * as logic from './globelogic.js';
 import { fitZoom, rasterSource, rasterStyle, shouldSpin, SPIN_DEG_PER_FRAME } from './globelogic.js';
@@ -21,7 +21,6 @@ import { fitZoom, rasterSource, rasterStyle, shouldSpin, SPIN_DEG_PER_FRAME } fr
 /** The pure helpers, for the pages that load this module on demand. */
 export { logic };
 
-const VENDOR = '/static/vendor/maplibre/';
 let lib = null;   // the MapLibre module, once loaded
 
 /** Can this browser draw the globe? MapLibre needs a WebGL 2 context. */
@@ -45,7 +44,7 @@ export function themeColor(name, dflt) {
 function loadCss() {
   if (document.querySelector('link[data-maplibre]')) return Promise.resolve();
   return new Promise((resolve) => {
-    const link = el('link', { rel: 'stylesheet', href: VENDOR + 'maplibre-gl.css', 'data-maplibre': '' });
+    const link = el('link', { rel: 'stylesheet', href: assetUrl('vendor/maplibre/maplibre-gl.css'), 'data-maplibre': '' });
     // A stylesheet that fails to load costs only the controls' looks.
     link.addEventListener('load', resolve);
     link.addEventListener('error', resolve);
@@ -55,7 +54,7 @@ function loadCss() {
 
 async function loadLib() {
   if (!lib) {
-    const [mod] = await Promise.all([import('../vendor/maplibre/maplibre-gl.mjs'), loadCss()]);
+    const [mod] = await Promise.all([import(assetUrl('vendor/maplibre/maplibre-gl.mjs')), loadCss()]);
     lib = mod;
   }
   return lib;

@@ -28,6 +28,27 @@ export async function loadMe() {
   return state.me;
 }
 
+/* Intent prefetch (prefetch.js): a read the user is about to need, fetched
+ * on hover/touch and handed to the first matching api('GET') within
+ * PREFETCH_TTL ms, once. Only reads, never kept past that: an older copy is
+ * dropped and the view fetches afresh. Any write empties the store. */
+const PREFETCH_TTL = 10000;
+const prefetched = new Map(); // path -> { at, res: Promise<Response> }
+
+export function prefetchApi(path) {
+  const hit = prefetched.get(path);
+  if (hit && Date.now() - hit.at < PREFETCH_TTL) return;
+  const res = fetch('/api' + path, { headers: { 'X-Wanderlost': state.csrf || '1', 'X-Purpose': 'prefetch' }, credentials: 'same-origin' });
+  res.catch(() => {});
+  prefetched.set(path, { at: Date.now(), res });
+}
+
+function takePrefetched(path) {
+  const hit = prefetched.get(path);
+  prefetched.delete(path);
+  return hit && Date.now() - hit.at < PREFETCH_TTL ? hit.res.catch(() => null) : null;
+}
+
 export async function api(method, path, body, retried) {
   const headers = { 'X-Wanderlost': state.csrf || '1' };
   let payload;
@@ -38,7 +59,9 @@ export async function api(method, path, body, retried) {
     payload = JSON.stringify(body);
     headers['Content-Type'] = 'application/json';
   }
-  const r = await fetch('/api' + path, { method, headers, body: payload, credentials: 'same-origin' });
+  if (method !== 'GET') prefetched.clear();
+  let r = method === 'GET' && !retried ? await takePrefetched(path) : null;
+  if (!r || !r.ok) r = await fetch('/api' + path, { method, headers, body: payload, credentials: 'same-origin' });
   if (r.status === 401) { location.href = '/login'; throw new Error('Sign in required'); }
   const data = await r.json().catch(() => ({}));
   // A stale CSRF token (a new sign-in in another tab, a server restart that

@@ -202,7 +202,8 @@ function renderTrip() {
  *  with the trip's name, dates and summary laid over it. */
 function tripHeader(t) {
   const hero = el('div', { class: 'hero' + (t.cover ? ' has-cover' : '') },
-    t.cover ? el('img', { class: 'hero-img', src: fileUrl(t.cover.file), alt: t.cover.caption || 'Trip cover',
+    // the hero is the trip page's largest paint: fetched first (perf pass, Dec 4)
+    t.cover ? el('img', { class: 'hero-img', fetchpriority: 'high', src: fileUrl(t.cover.file), alt: t.cover.caption || 'Trip cover',
       onclick: () => gallery([t.cover], 0) }) : null,
     el('div', { class: 'hero-shade', 'aria-hidden': 'true' }),
     // One row across the top: the cover's caption (cut short with an

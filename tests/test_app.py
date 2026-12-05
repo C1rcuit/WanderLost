@@ -175,7 +175,8 @@ class StartupTests(Base):
     def test_ui_and_assets_served(self):
         s, body, _ = self.req("GET", "/", raw=True)
         self.assertEqual(s, 200)
-        self.assertIn(b'<script type="module" src="/static/js/main.js">', body)
+        # fingerprinted URLs (perf pass, Dec 4): /static/v/<digest>/<file>
+        self.assertIn(b'<script type="module" src="/static/js/main.js">', re.sub(rb"/static/v/[0-9a-f]{12}/", b"/static/", body))
         for path in ("/static/js/main.js", "/static/js/boot.js", "/static/app.css", "/static/vendor/leaflet/leaflet.js"):
             self.assertEqual(self.req("GET", path, raw=True)[0], 200, path)
 
@@ -724,6 +725,7 @@ class LogoTests(unittest.TestCase):
     def test_app_page_links_the_icons_and_shows_the_mark(self):
         s, body, _ = self.srv.request("GET", "/", raw=True)
         self.assertEqual(s, 200)
+        body = re.sub(rb"/static/v/[0-9a-f]{12}/", b"/static/", body)  # fingerprinted URLs
         for link in ICON_LINKS:
             self.assertIn(link, body)
         self.assertNotIn(b'href="data:,"', body)
@@ -734,6 +736,7 @@ class LogoTests(unittest.TestCase):
         self.srv = Server(self.dir, WANDERLOST_PASSWORD="example-password")
         s, body, _ = self.srv.request("GET", "/login", raw=True)
         self.assertEqual(s, 200)
+        body = re.sub(rb"/static/v/[0-9a-f]{12}/", b"/static/", body)  # fingerprinted URLs
         for link in ICON_LINKS:
             self.assertIn(link, body)
         # Icons stay reachable signed out, so the sign-in tab shows the mark.

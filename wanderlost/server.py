@@ -59,7 +59,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__, archive, auth, flightlog, flights, fx, ics, immich, live, photos, places, scheduler, search, settings
-from . import adminlog, locality, oidc, sharelink, totp, trash
+from . import adminlog, assets, locality, oidc, sharelink, totp, trash
 from .store import (IDEAS, KIND_WORDS, MAX_SHIFT_DAYS, ConflictError, Store, StoreError, TRIP_LISTS, apply_fields, blank, find, files_in,
                     VERSIONED, new_id, now_iso, shift_trip_dates)
 
@@ -74,12 +74,36 @@ STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 # is a .json file with its own MIME type).
 STATIC_TYPES = {"manifest.json": "application/manifest+json"}
 # The service worker is served from the site root (/sw.js), so its scope is
-# the whole app. These static files are not worth precaching for offline use.
-# The shared-trip page's own files (static/share/) are not part of the app.
-# MapLibre (static/vendor/maplibre/, about 1.7 MB) is loaded on demand by the
-# Home and Flights globes only, so it is never precached; the worker answers
-# it network-first like any static file once a globe has asked for it.
-SW_SKIP = re.compile(r"(^|/)(LICENSE|sw\.js)$|^share/|^vendor/maplibre/")
+# the whole app. MapLibre (static/vendor/maplibre/, about 1.7 MB) is loaded
+# on demand by the Home and Flights globes only, so it is never precached.
+# The worker precaches the app SHELL only (perf pass, Dec 4): the page's own
+# styles and boot script, the icons, and the ES modules main.js and pwa.js
+# load at start (their static imports). Route modules (trip, Home, Flights),
+# Leaflet and MapLibre are cached by the worker on first use instead. The
+# whole precache stays under PRECACHE_BUDGET bytes gzipped (a test checks).
+SHELL_FILES = ("app.css", "js/boot.js", "logo.svg", "favicon.svg", "favicon-32.png", "manifest.json",
+               "icon-192.png", "apple-touch-icon.png")
+SHELL_MODULES = ("js/main.js", "js/pwa.js")
+PRECACHE_BUDGET = 200 * 1024
+# The app's routes and the module each one loads on demand (main.js imports
+# them dynamically; the page gets their static-import closures so a link the
+# user is about to follow can preload them).
+ROUTE_MODULES = {"home": "js/home.js", "trips": "js/trips.js", "trip": "js/trip.js", "flights": "js/flightsclaude.js"}
+# Files the page loads by URL (assetUrl() in util.js) rather than by import.
+PAGE_FILES = ("vendor/leaflet/leaflet.js", "vendor/leaflet/leaflet.css",
+              "vendor/maplibre/maplibre-gl.mjs", "vendor/maplibre/maplibre-gl.css")
+
+_ASSETS = {}
+_ASSETS_LOCK = threading.Lock()
+
+
+def static_tree():
+    """The static files in memory (assets.py), for the current STATIC_DIR."""
+    with _ASSETS_LOCK:
+        a = _ASSETS.get(STATIC_DIR)
+        if a is None:
+            a = _ASSETS[STATIC_DIR] = assets.Assets(STATIC_DIR)
+    return a.current()
 
 DEFAULT_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 DEFAULT_TILE_ATTRIBUTION = "&copy; OpenStreetMap contributors"
@@ -415,7 +439,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header(k, one)
         self.end_headers()
 
-    def send_bytes(self, status, ctype, body, extra=None):
+    def send_bytes(self, status, ctype, body, extra=None, compress=False):
+        """compress: gzip the body (level 6) when the client takes gzip and
+        it is worth it; never for images or files (callers never ask)."""
+        if compress:
+            extra = dict(extra or {})
+            extra["Vary"] = "Accept-Encoding"
+            if len(body) >= assets.GZIP_MIN and assets.accepts_gzip(self.headers.get("Accept-Encoding")):
+                gz = assets.gzip_bytes(body)
+                if len(gz) < len(body):
+                    body = gz
+                    extra["Content-Encoding"] = "gzip"
         self._headers(status, ctype, len(body), extra)
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -424,7 +458,31 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         h = {"Cache-Control": "no-store"}
         h.update(extra or {})
-        self.send_bytes(status, "application/json; charset=utf-8", body, h)
+        # A body holding the session's CSRF token (/api/me) is never
+        # compressed: compression plus a secret is the BREACH pattern.
+        secret = isinstance(obj, dict) and "csrf" in obj
+        self.send_bytes(status, "application/json; charset=utf-8", body, h, compress=not secret)
+
+    def send_cached(self, ctype, body, etag, cache, gz=None, vary=False, extra=None):
+        """A body with a strong ETag: 304 Not Modified when If-None-Match
+        names it, else the body (the gzip copy, with its own ETag, when one
+        is given and the client takes gzip)."""
+        h = {"Cache-Control": cache}
+        if vary or gz is not None:
+            h["Vary"] = "Accept-Encoding"
+        if gz is not None and assets.accepts_gzip(self.headers.get("Accept-Encoding")):
+            body, etag = gz, etag[:-1] + '-gz"'
+            h["Content-Encoding"] = "gzip"
+        h["ETag"] = etag
+        h.update(extra or {})
+        if assets.etag_matches(self.headers.get("If-None-Match"), etag):
+            self.send_response(304)
+            for k, v in h.items():
+                if k != "Content-Encoding":
+                    self.send_header(k, v)
+            self.end_headers()
+            return
+        self.send_bytes(200, ctype, body, h)
 
     def send_error_json(self, status, message):
         self.send_json(status, {"error": message})
@@ -541,6 +599,12 @@ class Handler(BaseHTTPRequestHandler):
         # the body is consumed, and a response sent with it still set
         # closes the connection instead (the finally below).
         self._body_pending = self._request_body_pending()
+        purpose = self.headers.get("Sec-Purpose") or self.headers.get("X-Purpose") or ""
+        if "prefetch" in purpose.lower():
+            # Prefetches are logged so wasted ones can be measured (perf pass,
+            # Dec 4): the browser's own (Sec-Purpose) and prefetch.js's
+            # intent prefetches (X-Purpose; a script may not set Sec-*).
+            self.log_message("prefetch (%s) %s", purpose[:40], sharelink.redact(self.path.split("?")[0]))
         try:
             return self._dispatch(method)
         finally:
@@ -813,6 +877,7 @@ class Handler(BaseHTTPRequestHandler):
         body = FORM_PAGE % {"title": html.escape(title), "action": action, "message": msg,
                             "form_token": token, "fields": fields, "button": html.escape(button),
                             "foot": foot, "script": script, "top": top, "button_class": button_class}
+        body = assets.version_html(body, static_tree())
         headers = {"Cache-Control": "no-store"}
         headers.update(extra or {})
         if set_cookie:
@@ -1144,16 +1209,15 @@ class Handler(BaseHTTPRequestHandler):
     # -- static + files -----------------------------------------------------
 
     def static(self, rel):
-        base = os.path.realpath(STATIC_DIR)
-        path = os.path.realpath(os.path.join(base, rel))
-        if not path.startswith(base + os.sep) or not os.path.isfile(path):
+        """A static file from memory (assets.py). A versioned URL with the
+        current digest is immutable for a year; anything else (a plain
+        /static/ URL, or an old digest from a page loaded before a deploy)
+        is the current file with no-cache, revalidated by ETag (a 304)."""
+        asset, immutable = static_tree().lookup(rel)
+        if asset is None:
             return self.send_error_json(404, "not found")
-        ctype = STATIC_TYPES.get(rel) or mimetypes.guess_type(path)[0] or "application/octet-stream"
-        if ctype.startswith("text/") or ctype in ("application/javascript", "application/manifest+json"):
-            ctype += "; charset=utf-8"
-        with open(path, "rb") as f:
-            body = f.read()
-        self.send_bytes(200, ctype, body, {"Cache-Control": "no-cache"})
+        self.send_cached(asset.ctype, asset.body, asset.etag, assets.IMMUTABLE if immutable else assets.REVALIDATE,
+                         gz=asset.gzipped(), vary=asset.compressible)
 
     def service_worker(self):
         """static/sw.js at /sw.js, with its cache version and precache list
@@ -1161,22 +1225,30 @@ class Handler(BaseHTTPRequestHandler):
         change to the app's files changes the worker's bytes: the browser
         installs the new worker, which drops the old cache. It holds no
         user data, so it is served outside the sign-in like /static/."""
+        tree = static_tree()
         version, files = static_manifest()
-        with open(os.path.join(STATIC_DIR, "sw.js"), encoding="utf-8") as f:
-            body = f.read()
+        body = tree.files["sw.js"].body.decode("utf-8")
         body = body.replace("__CACHE_VERSION__", version, 1)
-        body = body.replace('["__PRECACHE__"]', json.dumps(["/"] + ["/static/" + r for r in files]), 1)
+        body = body.replace('["__PRECACHE__"]', json.dumps(["/"] + [tree.url(r) for r in files]), 1)
         self.send_bytes(200, "text/javascript; charset=utf-8", body.encode("utf-8"),
-                        {"Cache-Control": "no-cache"})
+                        {"Cache-Control": "no-cache"}, compress=True)
 
     def index(self):
         """index.html with the saved theme on <html>, so the first paint
         already uses it (no flash of the default theme)."""
-        with open(os.path.join(STATIC_DIR, "index.html"), encoding="utf-8") as f:
-            page = f.read()
+        tree = static_tree()
+        page = assets.version_html(tree.files["index.html"].body.decode("utf-8"), tree)
         theme = self.app.store.settings_or_defaults()["theme"]
         page = page.replace('<html lang="en">', '<html lang="en" %s>' % settings.html_attributes(theme), 1)
-        self.send_bytes(200, "text/html; charset=utf-8", page.encode("utf-8"), {"Cache-Control": "no-store"})
+        meta = '<meta name="wl-assets" content="%s">\n' % html.escape(json.dumps(page_assets(tree), separators=(",", ":")))
+        page = page.replace("</head>", meta + "</head>", 1)
+        body = page.encode("utf-8")
+        # no-cache + a strong ETag: the browser keeps the page but asks each
+        # time, and an unchanged page costs a 304 (perf pass, Dec 4). Private:
+        # it is only sent signed in.
+        etag = '"%s"' % hashlib.sha256(body).hexdigest()[:20]
+        gz = assets.gzip_bytes(body) if len(body) >= assets.GZIP_MIN else None
+        self.send_cached("text/html; charset=utf-8", body, etag, "private, no-cache", gz=gz, vary=True)
 
     def serve_file(self, rest):
         slug, _, rel = rest.partition("/")
@@ -1185,14 +1257,25 @@ class Handler(BaseHTTPRequestHandler):
         ext = os.path.splitext(path)[1].lower()
         if ext not in UPLOAD_TYPES or not os.path.isfile(path):
             raise StoreError(404, "no such file")
-        with open(path, "rb") as f:
-            body = f.read()
         headers = {"Cache-Control": "private, max-age=300",
                    "Content-Disposition": "inline"}
         if ext == ".pdf":
             # A PDF is a document: served inline from this origin, it
             # must not be able to run script here (security sweep F9).
             headers["Content-Security-Policy"] = "sandbox"
+        # A validator, so a revalidation after the 5 minutes is a 304
+        # rather than the whole photo again (perf pass, Dec 4).
+        st = os.stat(path)
+        etag = '"f%x-%x"' % (st.st_size, st.st_mtime_ns)
+        if assets.etag_matches(self.headers.get("If-None-Match"), etag):
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", headers["Cache-Control"])
+            self.end_headers()
+            return
+        headers["ETag"] = etag
+        with open(path, "rb") as f:
+            body = f.read()
         self.send_bytes(200, UPLOAD_TYPES[ext][0], body, headers)
 
     # -- share links (U4; see sharelink.py) ------------------------------------
@@ -2769,20 +2852,29 @@ def changed(before, obj):
 
 
 def static_manifest():
-    """(version, files): a short digest of the static files' names and
-    contents, and their paths relative to STATIC_DIR (sorted) minus SW_SKIP."""
-    h = hashlib.sha256(__version__.encode())
-    files = []
-    for root, dirs, names in os.walk(STATIC_DIR):
-        dirs.sort()
-        for name in sorted(names):
-            full = os.path.join(root, name)
-            rel = os.path.relpath(full, STATIC_DIR).replace(os.sep, "/")
-            with open(full, "rb") as f:
-                h.update(rel.encode() + b"\0" + f.read() + b"\0")
-            if not SW_SKIP.search(rel):
-                files.append(rel)
+    """(version, files): the worker's cache version, a digest of every
+    static file's name and contents, and the shell it precaches (paths
+    relative to STATIC_DIR: SHELL_FILES and the start modules' imports)."""
+    tree = static_tree()
+    h = hashlib.sha256()
+    for d, digest in sorted(tree.groups.items()):
+        h.update(("%s\0%s\n" % (d, digest)).encode())
+    files = [r for r in SHELL_FILES if r in tree.files]
+    for entry in SHELL_MODULES:
+        files += [r for r in tree.module_closure(entry) if r not in files]
     return "wl-" + h.hexdigest()[:16], files
+
+
+def page_assets(tree):
+    """The asset map index.html carries (meta wl-assets): versioned URLs of
+    the files scripts load by URL, and each route's module closure minus
+    what the start already loaded (prefetch.js preloads them on intent)."""
+    start = set()
+    for entry in SHELL_MODULES:
+        start.update(tree.module_closure(entry))
+    routes = {name: [tree.url(r) for r in tree.module_closure(entry) if r not in start]
+              for name, entry in ROUTE_MODULES.items()}
+    return {"files": {r: tree.url(r) for r in PAGE_FILES if r in tree.files}, "routes": routes}
 
 
 def photo_room(entry):

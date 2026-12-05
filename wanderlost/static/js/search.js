@@ -6,7 +6,6 @@
 
 import { el, fill, fmtDate, fmtRange, $ } from './util.js';
 import { state, api } from './state.js';
-import { showTrip } from './trip.js';
 
 const MIN = 2;
 const DELAY = 250; // ms after the last keystroke
@@ -37,7 +36,7 @@ export function openHit(slug, h) {
   close();
   state.reveal = { slug, id: h.kind === 'trip' ? null : h.id };
   const target = '#/trip/' + encodeURIComponent(slug);
-  if (state.slug === slug && location.hash === target) showTrip(slug);
+  if (state.slug === slug && location.hash === target) import('./trip.js').then((m) => m.showTrip(slug)); // loaded: the trip is open
   else location.hash = target;
 }
 

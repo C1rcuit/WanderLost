@@ -25,7 +25,8 @@ const FOCUS_ZOOM = 16;
 // A dot's tap area (the visible dot is smaller, see .pin.dot in app.css).
 const DOT_HIT = 24;
 
-const L = window.L;
+// Leaflet is the global L, loaded on demand (loadLeaflet() in util.js): read it
+// when used, never captured at import, when it may not be there yet.
 // A switcher choice lasts for this browser tab's session; without one the
 // basemap follows the theme (dark palettes use "dark", light ones "streets").
 // The sources, their names and order are the shared registry (basemaps.js).
@@ -122,11 +123,11 @@ const STACK_STEP = 4;
 const STACK_STEP_DOT = 3;
 
 export function setupMap() {
-  if (!L) {
+  if (!window.L) {
     $('#map').append(el('p', { class: 'pad muted' }, 'The map library did not load.'));
     return;
   }
-  state.map = L.map('map', { zoomControl: true, worldCopyJump: true }).setView([20, 0], 2);
+  state.map = L.map('map', { zoomControl: true, worldCopyJump: true, preferCanvas: true /* vector layers on one canvas (perf pass, Dec 4); the pins are HTML icons either way */ }).setView([20, 0], 2);
   layers = {};
   const named = {};
   for (const b of basemapList(state.config)) {
@@ -315,7 +316,7 @@ function collapseFan() {
  *  { set(lat, lng), near() }: set() moves the marker (a search result was
  *  picked); near() is a [lat, lng] worth biasing a search to, or null. */
 export function setupPickMap(node, latIn, lngIn, onPick) {
-  if (!L) return { set() {}, near: () => null };
+  if (!window.L) return { set() {}, near: () => null };
   const lat = parseFloat(latIn.value), lng = parseFloat(lngIn.value);
   const has = isFinite(lat) && isFinite(lng);
   const center = has ? [lat, lng] : (state.map ? state.map.getCenter() : [20, 0]);

@@ -2,6 +2,7 @@
 helper and the optional API token. Only fictional values are used."""
 
 import hashlib
+import re
 import hmac
 import json
 import os
@@ -144,7 +145,11 @@ class PrePaintTests(Base):
         self.assertEqual(s, 200)
         self.assertIn(b'<html lang="en" data-mode="system" data-light="light" data-dark="dark" data-theme="light">', body)
         self.assertNotIn(b"--accent", body)
-        self.assertEqual(r.getheader("Cache-Control"), "no-store")
+        # The page is revalidated on every load (no-cache + ETag, perf pass
+        # Dec 4): a changed theme changes the body, so its ETag, so the page.
+        self.assertEqual(r.getheader("Cache-Control"), "private, no-cache")
+        self.assertTrue(r.getheader("ETag"))
+        body = re.sub(rb"/static/v/[0-9a-f]{12}/", b"/static/", body)
         # boot.js (blocking, in <head>) runs before the body is parsed.
         self.assertLess(body.index(b"/static/js/boot.js"), body.index(b"<body>"))
 

@@ -6,7 +6,12 @@ export const PALETTE = ['#2f6fb0', '#d0662b', '#2e9a5e', '#8a4fb8', '#c23b5a',
 
 export function el(tag, attrs, ...kids) {
   const n = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs || {})) {
+  // src and srcset go last: an image starts loading the moment it has a src,
+  // so loading="lazy" (and decoding, fetchpriority) set after it came too
+  // late and every "lazy" photo downloaded at once (perf pass, Dec 4).
+  const entries = Object.entries(attrs || {});
+  entries.sort((a, b) => LATE_ATTRS.has(a[0]) - LATE_ATTRS.has(b[0]));
+  for (const [k, v] of entries) {
     if (v == null || v === false) continue;
     if (k === 'class') n.className = v;
     else if (k.startsWith('on')) n.addEventListener(k.slice(2), v);
@@ -19,6 +24,46 @@ export function el(tag, attrs, ...kids) {
     n.append(c instanceof Node ? c : String(c));
   }
   return n;
+}
+
+const LATE_ATTRS = new Set(['srcset', 'src']);
+
+/* Static files the page loads by URL. index.html carries their fingerprinted
+ * URLs (<meta name="wl-assets">, made by the server), which the browser may
+ * keep for a year; the plain /static/ URL is the fallback (always works,
+ * revalidated each time). */
+let assetMap = null;
+export function pageAssets() {
+  if (!assetMap) {
+    try { assetMap = JSON.parse(document.querySelector('meta[name="wl-assets"]').content); } catch (e) { assetMap = {}; }
+    assetMap.files = assetMap.files || {};
+    assetMap.routes = assetMap.routes || {};
+  }
+  return assetMap;
+}
+export const assetUrl = (rel) => pageAssets().files[rel] || '/static/' + rel;
+
+/** Leaflet (window.L), loaded on first use: only the map views need it, so
+ *  the Trips list and the Home and Flights globes no longer download it.
+ *  Resolves once L is ready; a failure rejects and the next call retries. */
+let leafletLoading = null;
+export function loadLeaflet() {
+  if (window.L) return Promise.resolve(window.L);
+  if (!leafletLoading) {
+    leafletLoading = new Promise((resolve, reject) => {
+      if (!document.querySelector('link[data-leaflet]')) {
+        // before app.css, as it was in index.html: the app's rules override Leaflet's
+        const css = el('link', { rel: 'stylesheet', href: assetUrl('vendor/leaflet/leaflet.css'), 'data-leaflet': '' });
+        const first = document.head.querySelector('link[rel="stylesheet"]');
+        if (first) first.before(css); else document.head.append(css);
+      }
+      const s = el('script', { src: assetUrl('vendor/leaflet/leaflet.js') });
+      s.onload = () => (window.L ? resolve(window.L) : reject(new Error('Leaflet did not load')));
+      s.onerror = () => reject(new Error('Leaflet did not load'));
+      document.head.append(s);
+    }).catch((e) => { leafletLoading = null; throw e; });
+  }
+  return leafletLoading;
 }
 
 const SVG = 'http://www.w3.org/2000/svg';
