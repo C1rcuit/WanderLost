@@ -191,7 +191,10 @@ class HomeLayoutTests(unittest.TestCase):
 
     def test_map_fills_the_view_with_tiles_over_it(self):
         self.assertIn("app.className = 'home-page';", self.home)
-        self.assertIn("el('div', { class: 'home' }, el('div', { id: 'home-map', class: 'home-map' }), tiles)", self.home)
+        # The map, then the tiles in the phone sheet (sheet.js) and its tile bar.
+        self.assertIn("const page = el('div', { class: 'home' }, el('div', { id: 'home-map', class: 'home-map' }));", self.home)
+        self.assertIn("content: [tiles], bar: tabs.bar,", self.home)
+        self.assertIn("page.append(sheet.node, tabs.bar);", self.home)
         self.assertIn("body:has(> #app.home-page) { display: flex; flex-direction: column;", self.css)
         self.assertIn("#app.home-page { flex: 1 1 auto; min-height: 0; }", self.css)
         self.assertIn(".home-map { position: absolute; inset: 0; z-index: 0; }", self.css)
@@ -214,28 +217,47 @@ class HomeLayoutTests(unittest.TestCase):
         for var in ("var(--surface)", "var(--border)", "var(--radius-l)", "var(--shadow-2)", "var(--text)", "var(--accent)"):
             self.assertIn(var, block)
 
-    def test_phones_get_a_scrolling_column(self):
+    def test_phones_get_a_bottom_sheet(self):
+        """Phones: the tiles live in a bottom sheet over the map (owner
+        direction, Dec 4, after Flighty; supersedes the scrolling column)."""
         block = self.css[self.css.rindex("@media (max-width: 600px) {"):]
         block = block[:block.index("\n}\n")]
-        self.assertIn(".home-tiles {", block)
-        self.assertIn("flex-direction: column", block)
-        self.assertIn("overflow-y: auto", block)
-        self.assertIn("max-height: 52dvh", block)
-        # The column is the only scroller on phones: a tile-body scroller
-        # nested inside the old sideways row swallowed swipes whole and
-        # left the off-screen tiles unreachable (owner report, Dec 4).
-        self.assertIn(".home-tile-body { overflow-y: visible; }", block)
-        self.assertNotIn("overflow-x: auto", block)
-        # The column itself takes touches on phones (iOS hit-tests a touch
-        # scroller apart from the page; the wide layout's pointer-events:
-        # none column only worked through its children), and keeps a vh
-        # height cap ahead of dvh for browsers without dvh.
-        tiles = block[block.index(".home-tiles {"):]
-        tiles = tiles[:tiles.index("}")]
-        self.assertIn("pointer-events: auto", tiles)
-        self.assertLess(tiles.index("max-height: 52vh;"), tiles.index("max-height: 52dvh;"))
+        sheet = block[block.index(".wl-sheet {"):]
+        sheet = sheet[:sheet.index("}")]
+        for rule in ("position: absolute", "left: 0; right: 0; bottom: 0", "border-radius: 18px 18px 0 0",
+                     "touch-action: none", "background: var(--surface)"):
+            self.assertIn(rule, sheet)
+        # A translucent backdrop-filter on the moving sheet left a strip of the
+        # globe above it unpainted (Chromium, Dec 4 check); the sheet is solid.
+        self.assertNotIn("backdrop-filter", sheet)
+        self.assertNotIn("will-change", sheet)
+        # Collapsed, only the current tile shows; the content scrolls only fully open.
+        self.assertIn(".wl-sheet.is-peek .home-tile:not(.is-current) { display: none; }", block)
+        self.assertIn('.wl-sheet[data-rest="full"]:not(.is-dragging) .wl-sheet-scroll { overflow-y: auto;', block)
+        self.assertIn(".wl-sheet-scroll { display: block; position: relative;", block)   # offsetTop is measured in it
+        self.assertIn("overflow: hidden;", block[block.index(".wl-sheet-scroll {"):])
+        # The tiles inside are a plain column; the selection bar sits under the sheet.
+        self.assertIn(".wl-sheet .home-tiles { position: static;", block)
+        self.assertIn(".wl-sheet-bar { display: flex; position: absolute;", block)
+        self.assertIn('.wl-sheet-tab[aria-pressed="true"]', block)
+        # The map's bottom controls ride above the sheet.
+        self.assertIn("bottom: min(var(--wl-sheet-visible, 0px), 50%);", block)
         # Not the first 600px block: tests elsewhere read that one.
         self.assertLess(self.css.index("@media (max-width: 600px) {"), self.css.rindex("@media (max-width: 600px) {"))
+
+    def test_wide_screens_keep_the_column(self):
+        """Off phones the sheet's boxes vanish (display: contents), so the
+        tiles stand in the left column exactly as before."""
+        first_media = self.css.index("@media")
+        rule = ".wl-sheet, .wl-sheet-scroll { display: contents; }"
+        self.assertIn(rule, self.css)
+        self.assertIn(".wl-sheet-grip, .wl-sheet-bar, .wl-sheet-only { display: none; }", self.css)
+        at = self.css.index(rule)
+        # Top level (not inside any @media block).
+        self.assertEqual(self.css[:at].count("{") - self.css[:at].count("}"), 0)
+        self.assertIn(".home-tiles { position: absolute; z-index: 500; top: 14px; left: 14px; bottom: 14px; width: min(340px, calc(100% - 110px));",
+                      self.css)
+        self.assertGreater(first_media, 0)
 
     def test_no_other_phone_width_block_restyles_the_tiles(self):
         """A large phone (about 440px wide) also matches the 900px blocks:

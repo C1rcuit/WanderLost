@@ -152,3 +152,129 @@ export const EVENT_LABELS = {
 
 /** Which airport's clock an event's times belong to. */
 export const eventSide = (field) => (/departure/.test(field) ? 'origin' : /arrival/.test(field) ? 'destination' : null);
+
+/* -- the phone sheet's flight card and detail (flightsclaude.js) ------------
+ * Everything here reads the flight entry as /api/flightlog lists it (with
+ * its latest snapshot) and the airport rows; nothing is fetched. */
+
+/** The UTC instant (ms) of a wall-clock time `local` ('YYYY-MM-DDTHH:MM')
+ *  at an airport in zone `tz`; null when it cannot be read. Without a zone
+ *  the viewer's own is used. */
+export function zonedInstant(local, tz) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(local || '');
+  if (!m) return null;
+  const wall = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]);
+  if (!tz) return new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]).getTime();
+  let fmt;
+  try {
+    fmt = new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit',
+      day: '2-digit', hour: '2-digit', minute: '2-digit' });
+  } catch (e) { return zonedInstant(local, null); }
+  const offset = (ms) => {
+    const p = {};
+    for (const x of fmt.formatToParts(new Date(ms))) p[x.type] = x.value;
+    return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute) - ms;
+  };
+  // Twice: the first guess may sit across a clock change from the answer.
+  let t = wall - offset(wall);
+  t = wall - offset(t);
+  return t;
+}
+
+/** A countdown in words: '45m', '3h 05m', '2 days'. */
+export function fmtCountdown(m) {
+  m = Math.max(0, Math.round(m));
+  if (m >= 48 * 60) return Math.round(m / 1440) + ' days';
+  return fmtMinutes(m);
+}
+
+/** The best known departure and arrival instants (ms): actual, else
+ *  estimated, else scheduled from the snapshot, else as booked. */
+export function bestTimes(e, tzOf) {
+  const s = e.snapshot || {};
+  const at = (iso) => { const t = iso ? Date.parse(iso) : NaN; return isNaN(t) ? null : t; };
+  const dep = at(s.actual_departure) ?? at(s.estimated_departure) ?? at(s.scheduled_departure)
+    ?? zonedInstant(e.depart_local, tzOf(e.origin));
+  const arr = at(s.actual_arrival) ?? at(s.estimated_arrival) ?? at(s.scheduled_arrival)
+    ?? zonedInstant(e.arrive_local, tzOf(e.destination));
+  return { dep, arr };
+}
+
+/** Where a flight stands at `now` (ms), as the sheet's card and banner say it:
+ *  { tag: short capitals for the card, label: the banner's words, tone:
+ *  ok | live | warn | bad | plain }. */
+export function flightStatus(e, now, tzOf, today) {
+  const s = e.snapshot || {};
+  const { dep, arr } = bestTimes(e, tzOf);
+  const arrDelay = minutesBetween(s.scheduled_arrival, s.actual_arrival || s.estimated_arrival);
+  const depDelay = minutesBetween(s.scheduled_departure, s.actual_departure || s.estimated_departure);
+  const lateness = (m) => (m == null || Math.abs(m) < 1 ? 'on time' : m < 0 ? fmtMinutes(-m) + ' early' : fmtMinutes(m) + ' late');
+  if (s.status === 'cancelled') return { tag: 'CANCELLED', label: 'Cancelled', tone: 'bad' };
+  if (s.status === 'diverted') return { tag: 'DIVERTED', label: 'Diverted', tone: 'bad' };
+  if (s.status === 'arrived') {
+    return { tag: 'LANDED', label: 'Arrived ' + lateness(arrDelay), tone: arrDelay != null && arrDelay >= LATE ? 'warn' : 'ok' };
+  }
+  if (s.status === 'enroute' || (s.actual_departure && !s.actual_arrival)) {
+    const left = arr != null ? (arr - now) / 60000 : null;
+    const late = arrDelay != null && arrDelay >= LATE ? ' · ' + fmtMinutes(arrDelay) + ' late' : '';
+    return { tag: 'IN AIR', label: (left == null ? 'In the air' : left > 0 ? 'Lands in ' + fmtCountdown(left) : 'Landing') + late,
+      tone: late ? 'warn' : 'live' };
+  }
+  if (!e.snapshot && today && isPast(e, today)) return { tag: 'PAST', label: 'Past flight', tone: 'plain' };
+  const until = dep != null ? (dep - now) / 60000 : null;
+  const when = until == null ? (e.date ? 'Scheduled' : 'Date not set') : until > 0 ? 'Departs in ' + fmtCountdown(until) : 'Departing';
+  if (depDelay != null && depDelay >= LATE) return { tag: 'DELAYED', label: 'Delayed ' + fmtMinutes(depDelay) + ' · ' + when, tone: 'warn' };
+  return { tag: e.snapshot ? 'ON TIME' : 'SCHEDULED', label: when, tone: e.snapshot ? 'ok' : 'plain' };
+}
+
+/** The flight the collapsed sheet shows: one in the air, else the next
+ *  upcoming, else the latest previous; null when there are none. */
+export function currentFlight(list, today) {
+  const up = list.find((e) => e.snapshot && e.snapshot.status === 'enroute');
+  if (up) return up;
+  const { upcoming, past } = splitFlights(list, today);
+  return upcoming[0] || past[0] || null;
+}
+
+/** Total time (minutes) gate to gate by the best known times, else the
+ *  booked length; null when neither is known. */
+export function flightMinutes(e, tzOf) {
+  const { dep, arr } = bestTimes(e, tzOf);
+  if (dep != null && arr != null && arr > dep) return Math.round((arr - dep) / 60000);
+  return e.minutes ?? null;
+}
+
+/** One end of the Flighty-style detail: side 'dep' | 'arr'.
+ *  { code, airport, label, time, date, struck, note, tone, chips: [[name, value]] }
+ *  time: the best known local time; struck: the scheduled time when the
+ *  best differs from it; note: early/late in words. */
+export function sheetSide(e, side, ap) {
+  const dep = side === 'dep';
+  const code = dep ? e.origin : e.destination;
+  const a = (ap || {})[code] || {};
+  const s = e.snapshot || {};
+  const k = dep ? 'departure' : 'arrival';
+  const sched = s['scheduled_' + k], est = s['estimated_' + k], act = s['actual_' + k];
+  const best = act || est || sched;
+  const out = { code: code || '—', airport: [a.name, a.city].filter(Boolean).join(' · '),
+    label: '', time: null, date: null, struck: null, note: null, tone: null, chips: [] };
+  if (best) {
+    const p = zonedParts(best, a.tz), ps = zonedParts(sched, a.tz);
+    out.time = p && p.time; out.date = p && p.date;
+    out.label = act ? (dep ? 'Departed' : 'Arrived') : est && est !== sched ? 'Estimated' : 'Scheduled';
+    if (ps && p && sched && best !== sched && ps.time !== p.time) out.struck = ps.time;
+    const d = minutesBetween(sched, best);
+    if (d != null && sched && best !== sched) {
+      out.note = Math.abs(d) < 1 ? 'On time' : d < 0 ? fmtMinutes(-d) + ' early' : fmtMinutes(d) + ' late';
+      out.tone = d >= LATE ? 'warn' : 'ok';
+    }
+  } else {
+    const b = bookedParts(dep ? e.depart_local : e.arrive_local);
+    if (b) { out.time = b.time; out.date = b.date; out.label = 'Booked'; }
+  }
+  const t = s[k + '_terminal'], g = s[k + '_gate'];
+  if (t) out.chips.push(['Terminal', String(t)]);
+  if (g) out.chips.push(['Gate', String(g)]);
+  if (!dep && s.baggage_claim) out.chips.push(['Baggage', String(s.baggage_claim)]);
+  return out;
+}

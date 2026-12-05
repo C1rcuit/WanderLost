@@ -18,6 +18,14 @@
  * its row; tapping an airport names it. Each row's "Details" opens the
  * detail page, which keeps its own flat route map.
  *
+ * On phones (sheet.js) the tiles sit in a bottom sheet over the globe, in
+ * the Flighty pattern: collapsed, it shows the current flight as a card
+ * (the picked one, else one in the air, else the next, else the latest);
+ * open, the list and figures. Tapping a row there opens the flight inside
+ * the sheet — status banner, departure and arrival with their times, gates
+ * and baggage claim — drawn from the snapshot the list already carries,
+ * so nothing more is fetched; its "Full details" link opens the page.
+ *
  * Routes: #/flights (upcoming), #/flights/past (previous),
  *         #/flights/flight/<key> (detail); #/flights/claude/... also routes here. */
 
@@ -30,12 +38,16 @@ import { pickBasemap, readChoice, saveChoice } from './basemaps.js';
 import {
   statusChip, fmtMinutes, fmtMiles, splitFlights, byYear, rowTimes, zonedParts, bookedParts,
   minutesBetween, delayText, flightLabel, isPast, EVENT_LABELS, eventSide, LATE,
+  flightStatus, currentFlight, flightMinutes, sheetSide,
 } from './flightsclaudelogic.js';
+import { bottomSheet, isPhone } from './sheet.js';
 
 const L = window.L;
 const CHOICE_KEY = 'wl-flights-basemap';
 let detailMap = null;
 let globe = null;   // the list page's globe (a globe.js handle) while it is shown
+let sheet = null;   // the list page's phone sheet (a sheet.js handle)
+let sheetTick = 0;  // the card's and banner's countdowns
 // Bumped by every teardown (the router tears Flights down before any view):
 // a list load or globe still in flight when the user moves on draws nothing.
 let listSeq = 0;
@@ -44,6 +56,8 @@ export function teardownFlightsClaude() {
   listSeq++;
   if (detailMap) { detailMap.remove(); detailMap = null; }
   if (globe) { globe.remove(); globe = null; }
+  if (sheet) { sheet.destroy(); sheet = null; }
+  clearInterval(sheetTick); sheetTick = 0;
 }
 
 document.addEventListener('wl-theme', () => {
@@ -163,15 +177,100 @@ function figureTiles(data) {
 }
 
 /** Padding that keeps a framed route clear of the tiles: beside the column
- *  on wide screens, below it on phones; never over half the map. */
+ *  on wide screens, above the sheet on phones; never over half the map. */
 function tilePadding(node) {
   const box = $('.home-tiles'), m = node.getBoundingClientRect();
+  const half = (n, of) => Math.max(30, Math.min(n, of / 2));
+  if (sheet && sheet.active()) return { top: 30, left: 30, right: 30, bottom: half(sheet.visible() + 16, m.height) };
   if (!box) return { top: 30, left: 30, right: 30, bottom: 30 };
   const b = box.getBoundingClientRect();
-  const half = (n, of) => Math.max(30, Math.min(n, of / 2));
   return b.width < m.width * 0.6
     ? { left: half(b.right - m.left + 16, m.width), top: 30, right: 60, bottom: 30 }
     : { left: 30, top: half(b.bottom - m.top + 16, m.height), right: 60, bottom: 40 };
+}
+
+/* -- the phone sheet: the current flight's card and the in-sheet detail ---- */
+
+const cityWords = (e, ap) => {
+  const c = (code) => (ap[code] || {}).city || code || '—';
+  return c(e.origin) + ' to ' + c(e.destination);
+};
+/** The airline's name when it is stored as one (not as a 2–3 letter code). */
+const airlineName = (e) => (e.airline && !/^[A-Za-z0-9]{2,3}$/.test(e.airline) ? e.airline : '');
+
+/** The collapsed sheet's summary: the flight, its route in words, both ends
+ *  with their times, and where it stands. A tap opens it in the sheet. */
+function flightCard(e, ap, today, onOpen) {
+  const tzOf = (c) => (ap[c] || {}).tz;
+  const t = rowTimes(e, tzOf);
+  const st = flightStatus(e, Date.now(), tzOf, today);
+  const end = (code, p, right) => el('span', { class: 'cf-card-end' + (right ? ' cf-right' : '') },
+    el('strong', { class: 'cf-card-code' }, code || '—'),
+    el('span', { class: 'cf-card-time' }, (p && p.time) || '—'));
+  const card = el('button', { type: 'button', class: 'cf-card', 'data-key': e.key,
+    'aria-label': flightLabel(e) + ', ' + cityWords(e, ap) + ', ' + st.label + '. Open in the sheet.' },
+    el('span', { class: 'cf-card-top' },
+      el('strong', { class: 'cf-card-ident' }, flightLabel(e)),
+      el('span', { class: 'muted small cf-card-when' }, [airlineName(e), longDate(e.date)].filter(Boolean).join(' · ')),
+      el('span', { class: 'cf-card-tag cf-' + st.tone }, st.tag)),
+    el('span', { class: 'cf-card-words' }, cityWords(e, ap)),
+    el('span', { class: 'cf-card-ends' }, end(e.origin, t.dep),
+      el('span', { class: 'cf-card-mid', 'aria-hidden': 'true' }, el('span', { class: 'cf-card-line' }), '✈', el('span', { class: 'cf-card-line' })),
+      end(e.destination, t.arr ? Object.assign({}, t.arr, { time: t.arr.time && t.shift ? t.arr.time + (t.shift > 0 ? ' +' : ' ') + t.shift : t.arr.time }) : null, true)),
+    el('span', { class: 'cf-card-status cf-' + st.tone }, st.label));
+  card.addEventListener('click', () => onOpen(e.key));
+  return card;
+}
+
+/** The banner atop the in-sheet detail: where the flight stands, its total
+ *  time and distance. */
+function sheetBanner(node, e, ap, today) {
+  const tzOf = (c) => (ap[c] || {}).tz;
+  const st = flightStatus(e, Date.now(), tzOf, today);
+  const mins = flightMinutes(e, tzOf);
+  node.className = 'cf-sx-banner cf-' + st.tone;
+  return fill(node, el('strong', {}, st.label),
+    el('span', { class: 'small' }, [mins != null ? fmtMinutes(mins) + ' total' : null, e.miles != null ? fmtMiles(e.miles) : null]
+      .filter(Boolean).join(' · ')));
+}
+
+/** One end in the detail: airport, the big local time (the scheduled one
+ *  struck through beside it when they differ), early/late, and chips for
+ *  terminal, gate and (arriving) baggage claim. */
+function sheetEnd(title, s) {
+  return el('section', { class: 'cf-sx-side' },
+    el('div', { class: 'cf-sx-side-head' }, el('span', { class: 'stat-label' }, title), el('strong', { class: 'cf-sx-code' }, s.code)),
+    s.airport ? el('div', { class: 'muted small' }, s.airport) : null,
+    s.time
+      ? el('div', { class: 'cf-sx-time' }, el('strong', { class: 'cf-sx-big' }, s.time),
+        s.struck ? el('s', { class: 'cf-sx-struck', title: 'Scheduled' }, s.struck) : null,
+        s.note ? el('span', { class: 'cf-sx-note cf-' + s.tone }, s.note) : null)
+      : el('div', { class: 'muted' }, 'Time not known yet'),
+    el('div', { class: 'muted small' }, [s.label, s.date ? longDate(s.date) : null].filter(Boolean).join(' · ')),
+    s.chips.length ? el('div', { class: 'cf-sx-chips' }, s.chips.map(([k, v]) =>
+      el('span', { class: 'cf-sx-chip' }, el('span', { class: 'muted' }, k + ' '), el('strong', {}, v)))) : null);
+}
+
+/** The Flighty-style detail, inside the sheet. Returns its nodes and the
+ *  banner (the countdown redraws it in place). */
+function sheetDetail(e, ap, today, onBack) {
+  const tzOf = (c) => (ap[c] || {}).tz;
+  const mins = flightMinutes(e, tzOf);
+  const banner = sheetBanner(el('div', {}), e, ap, today);
+  const back = el('button', { type: 'button', class: 'cf-sx-back' }, '‹ Flights');
+  back.addEventListener('click', onBack);
+  return { banner, nodes: [
+    back,
+    el('div', { class: 'cf-sx-title' }, el('strong', { class: 'cf-sx-ident' }, flightLabel(e)),
+      el('span', { class: 'muted small' }, [airlineName(e), longDate(e.date)].filter(Boolean).join(' · '))),
+    el('div', { class: 'cf-sx-words' }, cityWords(e, ap)),
+    banner,
+    sheetEnd('Departure', sheetSide(e, 'dep', ap)),
+    el('div', { class: 'cf-sx-divider', 'aria-hidden': 'true' },
+      el('span', {}, [mins != null ? fmtMinutes(mins) : null, e.miles != null ? fmtMiles(e.miles) : null].filter(Boolean).join(' · ') || '✈')),
+    sheetEnd('Arrival', sheetSide(e, 'arr', ap)),
+    el('a', { class: 'cf-sx-more', href: BASE + '/flight/' + encodeURIComponent(e.key) }, 'Full details ›'),
+  ] };
 }
 
 async function showList(which) {
@@ -185,7 +284,7 @@ async function showList(which) {
   if (seq !== listSeq) return; // the user has moved on
   const ap = data.airports || {};
   const sets = splitFlights(data.flights, data.today);   // { upcoming, past }
-  const st = { which, key: null };
+  const st = { which, key: null, open: null };   // open: the flight shown inside the phone sheet
   const label = (w) => (w === 'past' ? 'Previous' : 'Upcoming') + ' (' + sets[w].length + ')';
   const btns = {};
   for (const w of ['upcoming', 'past']) {
@@ -195,6 +294,9 @@ async function showList(which) {
   const list = el('div', { class: 'cf-globe-list' });
   const note = el('p', { class: 'muted small cf-globe-note' });
   const mapNode = el('div', { id: 'cf-globe', class: 'home-map' });
+  const peek = el('div', { class: 'wl-sheet-only cf-peek' });
+  const detail = el('div', { class: 'wl-sheet-only cf-sx' });
+  let banner = null;
   const tiles = el('div', { class: 'home-tiles' },
     tile('cf-flights', 'Flights', '',
       el('div', { class: 'cf-seg', role: 'group', 'aria-label': 'Which flights' }, btns.upcoming, btns.past),
@@ -218,7 +320,8 @@ async function showList(which) {
       fill(list, rows.map((e) => flightRow(e, ap, e.key === st.key)));
     }
     list.querySelectorAll('.cf-pick-row').forEach((row) => {
-      row.querySelector('.cf-pick').addEventListener('click', () => pick(row.dataset.key, true));
+      // On a phone a row opens its flight in the sheet (and frames it).
+      row.querySelector('.cf-pick').addEventListener('click', () => (isPhone() ? openFlight(row.dataset.key) : pick(row.dataset.key, true)));
     });
     const off = rows.filter((e) => !onGlobe(e, ap)).length;
     note.textContent = off ? off + ' flight' + (off === 1 ? ' is' : 's are') + ' not on the globe: an airport is not in the reference table.' : '';
@@ -235,6 +338,41 @@ async function showList(which) {
       if (on && !frame) row.scrollIntoView({ block: 'nearest' });
     });
     if (globe) globe.draw(frame ? key : null);
+    if (st.open && st.open !== key && isPhone()) openFlight(key);
+    else drawPeek();
+  }
+
+  const byKey = (key) => data.flights.find((x) => x.key === key) || null;
+
+  /** The collapsed sheet's card: the picked flight, else the current one. */
+  function drawPeek() {
+    const e = (st.key && byKey(st.key)) || currentFlight(data.flights, data.today);
+    fill(peek, e ? flightCard(e, ap, data.today, openFlight)
+      : el('p', { class: 'muted small cf-peek-empty' }, 'No flights yet. Flights you add to a trip appear here.'));
+    if (sheet) sheet.refresh();
+  }
+
+  /** Show one flight inside the sheet, framed on the globe. */
+  function openFlight(key) {
+    const e = byKey(key);
+    if (!e || !sheet) return;
+    st.open = key;
+    const d = sheetDetail(e, ap, data.today, closeFlight);
+    banner = d.banner;
+    fill(detail, d.nodes);
+    sheet.node.classList.add('is-detail');
+    sheet.scroll.scrollTop = 0;
+    if (sheet.rest === 'collapsed') sheet.go('mid'); else sheet.refresh();
+    pick(key, true);
+  }
+
+  function closeFlight() {
+    st.open = null; banner = null;
+    sheet.node.classList.remove('is-detail');
+    fill(detail);
+    drawPeek();
+    const row = st.key && list.querySelector('.cf-pick-row.selected');
+    if (row) row.scrollIntoView({ block: 'nearest' });
   }
 
   function setWhich(w) {
@@ -244,13 +382,30 @@ async function showList(which) {
     history.replaceState(null, '', w === 'past' ? BASE + '/past' : BASE);
     for (const k of ['upcoming', 'past']) btns[k].setAttribute('aria-pressed', String(k === w));
     drawList();
+    drawPeek();
     if (globe) globe.draw(null, true);
   }
 
   $('#crumb').textContent = 'Flights';
   app.className = 'home-page';
-  fill(app, el('div', { class: 'home cf-globe-page' }, mapNode, tiles));
+  const page = el('div', { class: 'home cf-globe-page' }, mapNode);
+  sheet = bottomSheet(page, {
+    content: [peek, detail, tiles],
+    // Collapsed, the sheet shows the card, or with a flight open its head
+    // down to the status banner.
+    peek: () => (st.open && banner ? banner.offsetTop + banner.offsetHeight : peek.offsetTop + peek.offsetHeight) + 6,
+  });
+  page.append(sheet.node);
+  fill(app, page);
   drawList();
+  drawPeek();
+  sheet.start();
+  // The countdowns ("Lands in 1h 20m") move on with the clock.
+  sheetTick = setInterval(() => {
+    if (seq !== listSeq) return;
+    if (st.open && banner) { const e = byKey(st.open); if (e) sheetBanner(banner, e, ap, data.today); }
+    else drawPeek();
+  }, 30000);
   drawFlightGlobe(mapNode, data, sets, st, seq, (key) => pick(key, false));
 }
 

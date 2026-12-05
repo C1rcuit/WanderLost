@@ -14,8 +14,11 @@
  * The tiles: "On a trip" while today falls inside a trip (which day, the
  * next stop, directions, your location), the upcoming trips, the upcoming
  * flights, and the map's legend. On wide screens they stand in a column
- * along the left edge; on phones a shorter column that is the only scroller.
- * Each folds to its title; the fold is remembered.
+ * along the left edge. On phones they sit in a bottom sheet over the map
+ * (sheet.js, the Flighty pattern): a bar under it holds one entry per tile
+ * and picks the current tile, which is what the collapsed sheet shows;
+ * dragging the sheet up shows every tile in full, opened at the current
+ * one. Each tile folds to its title; the fold is remembered.
  *
  * Location: asked for only when the user taps "Show my location" (the
  * on-trip tile) or the map's locate button — both share one watch. Where
@@ -29,6 +32,7 @@ import { teardownMap } from './map.js';
 import { localToday } from './stats.js';
 import { isDark } from './theme.js';
 import { basemapList, pickBasemap, readChoice, saveChoice, tileLayer } from './basemaps.js';
+import { bottomSheet } from './sheet.js';
 import {
   currentTrip, nextStop, laterDayWhen, tripTiles, flightTiles, tripDay, stopLead, directionsFrom, locationLine,
 } from './homelogic.js';
@@ -43,6 +47,7 @@ let homeMap = null;
 let pad = { tl: [30, 30], br: [30, 30] }; // map padding that keeps clear of the tiles
 let now = null;         // the on-trip tile: { trip, today, stop, body, line, locBtn, dirLink }
 let tick = 0;
+let sheet = null;       // the phone sheet (sheet.js) holding the tiles
 // The one geolocation watch. status: see locationLine() in homelogic.js.
 const NO_GEO = () => ({ watch: null, status: 'idle', here: null, accuracy: 0, focus: null });
 let geo = NO_GEO();
@@ -62,6 +67,7 @@ export function teardownHome() {
   geo = NO_GEO();
   clearInterval(tick); tick = 0;
   now = null;
+  if (sheet) { sheet.destroy(); sheet = null; }
   if (homeMap) { homeMap.remove(); homeMap = null; }
 }
 
@@ -297,12 +303,13 @@ function locateControl() {
 }
 
 /** Padding that keeps a framed view clear of the tiles: beside the column
- *  on wide screens, below the row on phones; never over half the map. */
+ *  on wide screens, above the sheet on phones; never over half the map. */
 function measurePad() {
   const box = $('.home-tiles'), map = $('#home-map');
   if (!box || !map) return;
   const b = box.getBoundingClientRect(), m = map.getBoundingClientRect();
   const half = (n, of) => Math.max(30, Math.min(n, of / 2));
+  if (sheet && sheet.active()) { pad = { tl: [30, 30], br: [30, half(sheet.visible() + 16, m.height)] }; return; }
   pad = b.width < m.width * 0.6
     ? { tl: [half(b.right - m.left + 16, m.width), 30], br: [60, 30] }
     : { tl: [30, half(b.bottom - m.top + 16, m.height)], br: [60, 40] };
@@ -499,6 +506,40 @@ function flatFace(node, trips) {
   };
 }
 
+/* -- the phone sheet's tile bar ---------------------------------------------- */
+
+const BAR = {
+  now: ['Now', [['path', { d: 'M3 11 21 3l-8 18-2-8z' }]]],
+  trips: ['Trips', [['rect', { x: 3, y: 7, width: 18, height: 13, rx: 2 }], ['path', { d: 'M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M3 13h18' }]]],
+  flights: ['Flights', [['path', { d: 'M10.5 21 13 13.5l5.5 5.5 1.5-1.5-3-7.5 3.5-3.5a1.8 1.8 0 0 0-2.5-2.5L14.5 7.5 7 4.5 5.5 6l5.5 5.5L3.5 14 4 15.5l4.5-.5 1 1-.5 4.5z' }]]],
+  legend: ['Map', [['path', { d: 'M9 4 3 6v14l6-2 6 2 6-2V4l-6 2-6-2zM9 4v14M15 6v14' }]]],
+};
+
+/** The sheet's bar: one entry per tile; the entry pressed is the current
+ *  tile. Picking one shows it in the collapsed sheet, or (open) scrolls to it. */
+function tileBar(tiles, first) {
+  const nodes = [...tiles.querySelectorAll(':scope > .home-tile')];
+  const buttons = nodes.map((t) => {
+    const [label, glyph] = BAR[t.dataset.tile] || [t.dataset.tile, BAR.legend[1]];
+    const b = el('button', { type: 'button', class: 'wl-sheet-tab', 'data-tile': t.dataset.tile, 'aria-pressed': 'false' },
+      svgIcon(glyph, 'wl-sheet-tab-icon', 22), el('span', {}, label));
+    b.addEventListener('click', () => selectTile(t.dataset.tile, true));
+    return b;
+  });
+  const bar = el('nav', { class: 'wl-sheet-bar', 'aria-label': 'Home tiles' }, buttons);
+  let current = null;
+  function selectTile(id, scroll) {
+    current = nodes.find((t) => t.dataset.tile === id) || nodes[0];
+    for (const t of nodes) t.classList.toggle('is-current', t === current);
+    for (const b of buttons) b.setAttribute('aria-pressed', String(b.dataset.tile === current.dataset.tile));
+    if (!scroll || !sheet) return;
+    if (sheet.rest === 'collapsed') sheet.refresh();
+    else sheet.scroll.scrollTo({ top: Math.max(0, current.offsetTop - 8), behavior: 'smooth' });
+  }
+  selectTile(first, false);
+  return { bar, current: () => current };
+}
+
 /* -- the view --------------------------------------------------------------- */
 
 export async function showHome() {
@@ -533,7 +574,17 @@ export async function showHome() {
     cur ? nowTile(cur, today) : null,
     tripsTile(trips, today), flightsTile(flights, today), legendTile(trips));
   app.className = 'home-page';
-  fill(app, el('div', { class: 'home' }, el('div', { id: 'home-map', class: 'home-map' }), tiles));
+  const page = el('div', { class: 'home' }, el('div', { id: 'home-map', class: 'home-map' }));
+  const tabs = tileBar(tiles, cur ? 'now' : 'trips');
+  sheet = bottomSheet(page, {
+    content: [tiles], bar: tabs.bar,
+    peek: () => { const t = tabs.current(); return t.offsetTop + t.offsetHeight + 6; },
+    anchor: () => tabs.current(),
+    onRest: () => measurePad(),
+  });
+  page.append(sheet.node, tabs.bar);
+  fill(app, page);
+  sheet.start();
   drawHomeMap(trips);
   if (!cur) return;
   tick = setInterval(tickNow, 60000); // the next stop moves on with the clock

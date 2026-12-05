@@ -290,6 +290,54 @@ body:has(> #app.home-page) { display: flex; flex-direction: column; height: 100v
 .home-tile .stat-value { font-size: 1.1rem; }
 .home-tile .cf-year { margin: 4px 0 0; font-size: .9rem; }
 .home-tile .cf-table { font-size: .88rem; }
+/* The phone sheet (sheet.js) off phones: its boxes vanish, so the tiles
+   stand in their column exactly as before; its own parts are not shown. */
+.wl-sheet, .wl-sheet-scroll { display: contents; }
+.wl-sheet-grip, .wl-sheet-bar, .wl-sheet-only { display: none; }
+/* Flights in the phone sheet: the current flight's card and the open
+   flight (Flighty's layout: status banner, each end's big local time with
+   the scheduled one struck through, gate and terminal chips). */
+.cf-card { display: grid; gap: 7px; width: 100%; min-width: 0; padding: 12px 14px; font: inherit; color: var(--text);
+  text-align: left; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-l);
+  box-shadow: var(--shadow-1); cursor: pointer; }
+.cf-card:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.cf-card-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.cf-card-ident { flex: none; font-size: 1.05rem; }
+.cf-card-when { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cf-card-tag { flex: none; font-size: .68rem; font-weight: 800; letter-spacing: .07em; padding: 2px 8px; border-radius: var(--radius-pill); }
+.cf-card-words { font-weight: 600; overflow-wrap: anywhere; }
+.cf-card-ends { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.cf-card-end { display: grid; flex: none; }
+.cf-card-end.cf-right { text-align: right; }
+.cf-card-code { font-size: 1.5rem; line-height: 1.1; letter-spacing: .02em; }
+.cf-card-time { font-size: .88rem; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cf-card-mid { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; color: var(--muted); }
+.cf-card-line { flex: 1; border-top: 2px dotted var(--border); }
+.cf-card-status { justify-self: start; font-size: .85rem; font-weight: 700; padding: 3px 10px; border-radius: var(--radius-pill); }
+.cf-plain { color: var(--muted); background: var(--surface-2); }
+.cf-peek-empty { margin: 4px 2px 0; }
+.cf-sx { display: grid; gap: 10px; min-width: 0; }
+.cf-sx-back { justify-self: start; font: inherit; font-weight: 600; color: var(--accent-text); background: none; border: 0;
+  padding: 2px 0; cursor: pointer; }
+.cf-sx-title { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
+.cf-sx-ident { font-size: 1.3rem; }
+.cf-sx-words { margin-top: -6px; font-size: 1.05rem; font-weight: 600; overflow-wrap: anywhere; }
+.cf-sx-banner { display: grid; gap: 2px; padding: 10px 14px; border-radius: var(--radius-m); }
+.cf-sx-banner strong { font-size: 1.1rem; }
+.cf-sx-side { display: grid; gap: 4px; min-width: 0; padding: 12px 14px; background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius-l); }
+.cf-sx-side-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.cf-sx-code { font-size: 1.2rem; }
+.cf-sx-time { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
+.cf-sx-big { font-size: 2rem; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.cf-sx-struck { color: var(--muted); font-size: 1rem; font-variant-numeric: tabular-nums; }
+.cf-sx-note { font-size: .76rem; font-weight: 700; padding: 2px 9px; border-radius: var(--radius-pill); white-space: nowrap; }
+.cf-sx-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.cf-sx-chip { font-size: .85rem; padding: 4px 10px; border-radius: var(--radius-pill); background: var(--surface-2);
+  border: 1px solid var(--border); }
+.cf-sx-divider { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: .85rem; }
+.cf-sx-divider::before, .cf-sx-divider::after { content: ""; flex: 1; border-top: 1px dashed var(--border); }
+.cf-sx-more { justify-self: start; font-weight: 600; }
 .topbar { position: sticky; top: 0; z-index: 1000; height: var(--topbar); display: flex; align-items: center; gap: 12px;
   padding: 0 18px; background: var(--grad-topbar); border-bottom: 1px solid var(--border);
   -webkit-backdrop-filter: blur(12px) saturate(1.2); backdrop-filter: blur(12px) saturate(1.2); }
@@ -1069,24 +1117,56 @@ select { color: var(--text); background: var(--surface); border: 1px solid var(-
 .share-panel .share-sub { margin: 0 0 4px; font-size: 1rem; }
 .share-panel .share-link-url { flex: 1 1 16em; min-width: 0; font-family: ui-monospace, monospace; font-size: .85rem; }
 
-/* -- Home on phones: the tiles as one scrolling column over the map -------
-   The column is the ONLY scroller (tile bodies do not scroll on phones):
-   a nested scroller inside a horizontal row swallowed sideways swipes
-   whole, leaving the off-screen tiles unreachable (owner report, Dec 4).
-   The column takes touches itself (pointer-events: auto): on wide screens
-   it spans the map's height and lets map drags through its gaps, but on a
-   phone it is only as tall as its tiles, and iOS hit-tests a touch scroller
-   separately from the page, so the scroller must not rely on its children
-   to be touchable. 52vh first: a browser without dvh keeps a height cap. */
+/* -- Home and Flights on phones: a bottom sheet over the map (sheet.js) ----
+   The Flighty pattern (owner direction, Dec 4): the map fills the screen and
+   the tiles live in a sheet with rounded top corners and a grip, resting
+   collapsed (Home: the current tile; Flights: the current flight's card or
+   an open flight's head), halfway, or fully open. sheet.js sizes it and
+   moves it with a transform; it owns every touch that starts on it
+   (touch-action: none) except a scroll of the fully open content, which is
+   the only state in which the content scrolls. Home's bar of tile entries
+   sits fixed under it. The map's bottom controls ride above the visible
+   sheet (--wl-sheet-visible, set by sheet.js). Off phones, see the rule
+   above the Flights card styles: the sheet's boxes vanish (display:
+   contents) and the tiles lay out as the column. */
 
 @media (max-width: 600px) {
-  .home-tiles { top: 10px; left: 10px; right: auto; bottom: auto; width: min(340px, calc(100% - 20px));
-    max-height: 52vh; max-height: 52dvh; flex-direction: column; align-items: stretch; pointer-events: auto;
-    overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
-    padding: 0; scroll-snap-type: none; -webkit-overflow-scrolling: touch; }
-  .home-tile { flex: none; width: 100%; max-height: none; display: flex; flex-direction: column; }
-  .home-tile-body { overflow-y: visible; }
-  /* Pinch zooms on a phone; the switcher and locate buttons stay, clear of the column. */
+  .home { isolation: isolate; }
+  .wl-sheet { display: flex; flex-direction: column; position: absolute; z-index: 1100; left: 0; right: 0; bottom: 0;
+    height: 45%; color: var(--text); background: var(--surface);
+    border: 1px solid var(--border); border-bottom: 0; border-radius: 18px 18px 0 0; box-shadow: var(--shadow-3);
+    touch-action: none; }
+  .wl-sheet.is-animating { transition: transform .3s cubic-bezier(.2, .8, .2, 1); }
+  .wl-sheet-grip { display: flex; flex: none; align-items: center; justify-content: center; width: 100%; height: 24px;
+    padding: 0; background: none; border: 0; border-radius: 18px 18px 0 0; cursor: grab; }
+  .wl-sheet-grip:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .wl-sheet-grip-bar { display: block; width: 38px; height: 5px; border-radius: var(--radius-pill);
+    background: color-mix(in srgb, var(--muted) 55%, transparent); }
+  .wl-sheet-scroll { display: block; position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden;
+    overscroll-behavior: contain; padding: 0 12px calc(16px + env(safe-area-inset-bottom, 0px)); }
+  .wl-sheet[data-rest="full"]:not(.is-dragging) .wl-sheet-scroll { overflow-y: auto; -webkit-overflow-scrolling: touch; touch-action: pan-y; }
+  .wl-sheet .home-tiles { position: static; inset: auto; width: auto; max-height: none; display: flex; flex-direction: column;
+    gap: 10px; padding: 0; overflow: visible; pointer-events: auto; }
+  .wl-sheet .home-tile { flex: none; width: 100%; }
+  .wl-sheet.is-peek .home-tile:not(.is-current) { display: none; }
+  .wl-sheet-only { display: block; }
+  .wl-sheet .cf-sx { display: grid; }
+  .wl-sheet.is-detail .cf-peek, .wl-sheet.is-detail .home-tiles { display: none; }
+  .wl-sheet:not(.is-detail) .cf-sx { display: none; }
+  .wl-sheet .cf-peek { margin-bottom: 10px; }
+  .wl-sheet .cf-open { display: none; }   /* a row opens its flight in the sheet; "Full details" is there */
+  .wl-sheet-bar { display: flex; position: absolute; z-index: 1101; left: 0; right: 0; bottom: 0; gap: 2px;
+    padding: 4px 6px calc(4px + env(safe-area-inset-bottom, 0px)); background: var(--surface);
+    border-top: 1px solid var(--border); touch-action: manipulation; }
+  .wl-sheet-tab { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 2px;
+    padding: 6px 2px 4px; font: inherit; font-size: .72rem; font-weight: 600; color: var(--muted); background: none;
+    border: 0; border-radius: var(--radius-s); cursor: pointer; }
+  .wl-sheet-tab[aria-pressed="true"] { color: var(--accent-text); }
+  .wl-sheet-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  /* The map's bottom controls and credits ride above the sheet (never past half the map). */
+  .home .maplibregl-ctrl-bottom-right, .home .maplibregl-ctrl-bottom-left, .home .leaflet-bottom {
+    bottom: min(var(--wl-sheet-visible, 0px), 50%); }
+  /* Pinch zooms on a phone; the switcher and locate buttons stay. */
   .home .leaflet-control-zoom { display: none; }
   .home .maplibregl-ctrl-group:has(> .maplibregl-ctrl-zoom-in) { display: none; }
 }
