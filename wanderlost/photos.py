@@ -87,7 +87,7 @@ GOOGLE_MEDIA = "https://places.googleapis.com/v1/%s/media?maxWidthPx=%d&maxHeigh
 # must be HTTPS and on one of these, so a bad response cannot point the
 # server at the LAN.
 ALLOWED_HOSTS = {
-    "wikimedia": ("upload.wikimedia.org",),
+    "wikimedia": ("upload.wikimedia.org", "thumb.wikimedia.org"),
     # Trip covers: Commons now answers thumbnail requests with
     # thumb.wikimedia.org URLs, in standard widths (see COVER_WIDTH).
     "wikimedia-cover": ("upload.wikimedia.org", "thumb.wikimedia.org"),
