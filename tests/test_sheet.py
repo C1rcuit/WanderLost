@@ -245,7 +245,8 @@ class SheetWiringTests(unittest.TestCase):
                       self.flights)
 
     def test_flights_card_and_detail_in_the_sheet(self):
-        self.assertIn("content: [peek, detail, tiles],", self.flights)
+        # The sheet's head row ("Flights" + Add a flight) sits above the card.
+        self.assertIn("content: [sheetHead, peek, detail, tiles],", self.flights)
         self.assertIn("currentFlight(data.flights, data.today)", body(self.flights, "  function drawPeek() {"))
         # A row opens its flight in the sheet on phones; wide screens keep picking.
         self.assertIn("(isPhone() ? openFlight(row.dataset.key) : pick(row.dataset.key, true))", self.flights)

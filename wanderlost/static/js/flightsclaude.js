@@ -26,6 +26,11 @@
  * and baggage claim — drawn from the snapshot the list already carries,
  * so nothing more is fetched; its "Full details" link opens the page.
  *
+ * "Add a flight" (in the Flights tile, and atop the phone sheet) tracks a
+ * flight that is on no trip: POST /api/flights, which runs the shared
+ * lookup when the date is inside the live window and otherwise keeps the
+ * times typed here. Trip flights still arrive by themselves.
+ *
  * Routes: #/flights (upcoming), #/flights/past (previous),
  *         #/flights/flight/<key> (detail); #/flights/claude/... also routes here. */
 
@@ -41,6 +46,7 @@ import {
   flightStatus, currentFlight, flightMinutes, sheetSide,
 } from './flightsclaudelogic.js';
 import { bottomSheet, isPhone } from './sheet.js';
+import { modal, form } from './ui.js';
 
 const L = window.L;
 const CHOICE_KEY = 'wl-flights-basemap';
@@ -273,6 +279,42 @@ function sheetDetail(e, ap, today, onBack) {
   ] };
 }
 
+/* -- adding a flight by hand -------------------------------------------- */
+
+/** The "Add a flight" dialog. `today` is the server's date; `done(which)`
+ *  redraws the list on the set the new flight belongs to. */
+function addFlightDialog(today, done) {
+  const f = form([
+    { key: 'flight', label: 'Flight (airline code and number)', placeholder: 'AA 123', autocapitalize: 'characters', maxlength: 12 },
+    { key: 'date', label: 'Date (local departure)', type: 'date' },
+    { key: 'origin', label: 'From (airport code, optional)', placeholder: 'ORD', autocapitalize: 'characters', maxlength: 3 },
+    { key: 'destination', label: 'To (airport code, optional)', placeholder: 'LHR', autocapitalize: 'characters', maxlength: 3 },
+    { key: 'dep_time', label: 'Departs (local time, optional)', type: 'time' },
+    { key: 'arr_time', label: 'Arrives (local time, optional)', type: 'time' },
+  ], { date: today });
+  const body = el('div', {}, f.node,
+    el('p', { class: 'muted small' }, 'Flights on a trip are added for you. Within about two days of departure, or ten days after, ',
+      'live data fills in the route and times; otherwise the times you enter here are shown.'));
+  modal('Add a flight', body, [
+    { label: 'Cancel', onclick: () => true },
+    { label: 'Add flight', class: 'primary', onclick: async () => {
+      const v = (k) => f.inputs[k].value.trim();
+      const payload = { flight: v('flight'), date: v('date'), origin: v('origin').toUpperCase(),
+        destination: v('destination').toUpperCase(), dep_time: v('dep_time'), arr_time: v('arr_time') };
+      if (!payload.flight || !payload.date) { toast('Enter the flight and its date.', true); return false; }
+      let r;
+      try { r = await api('POST', '/flights', payload); } catch (e) { toast(e.message, true); return false; }
+      toast(r.already_tracked ? r.message : 'Flight added');
+      done(r.flight.date < today ? 'past' : 'upcoming');
+      return true;
+    } },
+  ]);
+}
+
+function addFlightButton(today, done, cls) {
+  return el('button', { type: 'button', class: 'btn small ' + cls, onclick: () => addFlightDialog(today, done) }, 'Add a flight');
+}
+
 async function showList(which) {
   const app = $('#app');
   const seq = listSeq;
@@ -297,9 +339,20 @@ async function showList(which) {
   const peek = el('div', { class: 'wl-sheet-only cf-peek' });
   const detail = el('div', { class: 'wl-sheet-only cf-sx' });
   let banner = null;
+  // After an add, draw the list again on the set the flight landed in.
+  const reload = (w) => {
+    if (seq !== listSeq) return;
+    history.replaceState(null, '', w === 'past' ? BASE + '/past' : BASE);
+    teardownFlightsClaude();
+    showList(w);
+  };
+  const sheetHead = el('div', { class: 'wl-sheet-only cf-sheet-head' },
+    el('strong', {}, 'Flights'), addFlightButton(data.today, reload, 'cf-add'));
   const tiles = el('div', { class: 'home-tiles' },
     tile('cf-flights', 'Flights', '',
-      el('div', { class: 'cf-seg', role: 'group', 'aria-label': 'Which flights' }, btns.upcoming, btns.past),
+      el('div', { class: 'cf-head-row' },
+        el('div', { class: 'cf-seg', role: 'group', 'aria-label': 'Which flights' }, btns.upcoming, btns.past),
+        addFlightButton(data.today, reload, 'cf-add cf-add-wide')),
       data.configured ? null : el('p', { class: 'muted small' },
         'Live status is off on this server, so gates, delays and aircraft are not shown. Booked times, miles and stats work without it.'),
       list, note),
@@ -311,7 +364,7 @@ async function showList(which) {
       const other = sets.past.length && st.which === 'upcoming';
       fill(list, st.which === 'past'
         ? el('p', { class: 'muted small' }, 'No previous flights yet.')
-        : el('p', { class: 'muted small' }, other ? 'No upcoming flights.' : 'No upcoming flights. Flights you add to a trip appear here.'),
+        : el('p', { class: 'muted small' }, other ? 'No upcoming flights.' : 'No upcoming flights. Flights on your trips appear here, or use Add a flight.'),
       other ? el('button', { type: 'button', class: 'btn small', onclick: () => setWhich('past') }, 'Show previous flights (' + sets.past.length + ')') : null);
     } else if (st.which === 'past') {
       fill(list, byYear(rows).map((g) => el('div', { class: 'cf-year-group' },
@@ -348,7 +401,7 @@ async function showList(which) {
   function drawPeek() {
     const e = (st.key && byKey(st.key)) || currentFlight(data.flights, data.today);
     fill(peek, e ? flightCard(e, ap, data.today, openFlight)
-      : el('p', { class: 'muted small cf-peek-empty' }, 'No flights yet. Flights you add to a trip appear here.'));
+      : el('p', { class: 'muted small cf-peek-empty' }, 'No flights yet. Flights on your trips appear here, or use Add a flight.'));
     if (sheet) sheet.refresh();
   }
 
@@ -390,7 +443,7 @@ async function showList(which) {
   app.className = 'home-page';
   const page = el('div', { class: 'home cf-globe-page' }, mapNode);
   sheet = bottomSheet(page, {
-    content: [peek, detail, tiles],
+    content: [sheetHead, peek, detail, tiles],
     // Collapsed, the sheet shows the card, or with a flight open its head
     // down to the status banner.
     peek: () => (st.open && banner ? banner.offsetTop + banner.offsetHeight : peek.offsetTop + peek.offsetHeight) + 6,

@@ -270,6 +270,9 @@ body:has(> #app.home-page) { display: flex; flex-direction: column; height: 100v
 .globe-popup.maplibregl-popup-anchor-left .maplibregl-popup-tip { border-right-color: var(--surface); }
 .globe-popup.maplibregl-popup-anchor-right .maplibregl-popup-tip { border-left-color: var(--surface); }
 .home-you { width: 18px; height: 18px; }
+.cf-head-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.cf-head-row .cf-seg { flex: 1; min-width: 0; }
+.cf-add { flex: none; white-space: nowrap; }
 .cf-seg { display: flex; border: 1px solid var(--border); border-radius: var(--radius-m); overflow: hidden; }
 .cf-seg-btn { flex: 1; font: inherit; font-weight: 600; font-size: .9rem; padding: 7px 8px; background: var(--surface);
   color: var(--text); border: 0; cursor: pointer; }
@@ -1154,6 +1157,8 @@ select { color: var(--text); background: var(--surface); border: 1px solid var(-
   .wl-sheet.is-detail .cf-peek, .wl-sheet.is-detail .home-tiles { display: none; }
   .wl-sheet:not(.is-detail) .cf-sx { display: none; }
   .wl-sheet .cf-peek { margin-bottom: 10px; }
+  .wl-sheet .cf-sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 2px 8px; }
+  .wl-sheet.is-detail .cf-sheet-head, .wl-sheet .cf-add-wide { display: none; }
   .wl-sheet .cf-open { display: none; }   /* a row opens its flight in the sheet; "Full details" is there */
   .wl-sheet-bar { display: flex; position: absolute; z-index: 1101; left: 0; right: 0; bottom: 0; gap: 2px;
     padding: 4px 6px calc(4px + env(safe-area-inset-bottom, 0px)); background: var(--surface);

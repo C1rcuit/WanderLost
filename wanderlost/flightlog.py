@@ -176,11 +176,12 @@ def _measure(e):
     e["minutes"] = minutes if minutes is not None and 0 < minutes < 24 * 60 else None
 
 
-def gather(store, fstore, can_see=None):
+def gather(store, fstore, can_see=None, can_see_record=None):
     """Every flight visible to the caller: trip flight records (all trips
     the caller may open) merged with tracked records by identity
-    (IDENT-DATE, as in E1), plus tracked flights not on a trip. A flight
-    booked on two trips appears once, with the second trip in also_on."""
+    (IDENT-DATE, as in E1), plus tracked flights not on a trip that
+    can_see_record(rec) allows (the caller's own hand-added flights). A
+    flight booked on two trips appears once, with the second trip in also_on."""
     seen = can_see or (lambda slug: True)
     entries = {}
     for summary in store.list_trips():
@@ -204,6 +205,8 @@ def gather(store, fstore, can_see=None):
             continue
         link = rec.get("trip") or {}
         if link.get("slug") and not seen(link["slug"]):
+            continue
+        if can_see_record is not None and not can_see_record(rec):
             continue
         e = _blank(rec["id"])
         _attach(e, rec)

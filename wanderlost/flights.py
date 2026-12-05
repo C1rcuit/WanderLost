@@ -166,6 +166,18 @@ class FlightStore:
                 f.write("\n")
             os.replace(tmp, path)
 
+    def add(self, rec):
+        """Store a new record unless one with its id exists: the check and
+        the write happen under one lock, so two concurrent adds of the same
+        flight make one record. Returns the existing record, or None when
+        `rec` was written."""
+        with _LOCK:
+            existing = self.get(rec["id"])
+            if existing is not None:
+                return existing
+            self.put(rec)
+            return None
+
     def delete(self, fid):
         path = self._path(fid)
         with _LOCK:
@@ -232,6 +244,80 @@ def new_record(ident, date, airline="", flight_number="", origin="", destination
         "lookup_note": None,
         "snapshot": None, "history": [], "events": [],
     }
+
+
+# ---------------------------------------------------------------------------
+# Flights added by hand (the Flights page's "Add a flight")
+# ---------------------------------------------------------------------------
+
+HAND_NOTE = "Times entered by hand — this flight is outside the live tracking window"
+HAND_NOTE_UNTRACKED = "Times entered by hand — no live data for this flight"
+
+
+def parse_flight(text):
+    """'AA 123', 'AA123', 'B6 45' (IATA) or 'AAL123' (ICAO) -> (code, digits),
+    or None when it is neither."""
+    m = re.fullmatch(r"\s*([A-Za-z]{3}|[A-Za-z0-9]{2})\s*-?\s*(\d{1,5})\s*", str(text or ""))
+    if not m or m.group(1).isdigit():
+        return None
+    return m.group(1).upper(), m.group(2)
+
+
+def hand_times(date, origin, destination, dep, arr):
+    """Hand-entered local clock times ('HH:MM', at the origin and the
+    destination) on the departure date -> (dep_utc, arr_utc) as the ISO 'Z'
+    strings snapshots carry; None for a time not given. An arrival that would
+    fall before the departure is moved on a day at a time (overnight and
+    date-line flights). Raises ValueError with a readable reason."""
+    from zoneinfo import ZoneInfo
+    from . import airports
+    d = _parse_date(date)
+    if d is None:
+        raise ValueError("a date (YYYY-MM-DD) is required")
+
+    def at(hhmm, code, which):
+        if not hhmm:
+            return None
+        m = re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)", hhmm)
+        if not m:
+            raise ValueError("the %s time must be HH:MM (24-hour)" % which)
+        a = airports.info(code) if code else None
+        if not a:
+            raise ValueError("a %s time needs a known %s airport, to place it in that airport's time zone"
+                             % (which, "origin" if which == "departure" else "destination"))
+        try:
+            zone = ZoneInfo(a["tz"])
+        except Exception:
+            raise ValueError("this server has no time-zone data for %s" % code)
+        local = _dt.datetime(d.year, d.month, d.day, int(m.group(1)), int(m.group(2)), tzinfo=zone)
+        return local.astimezone(_dt.timezone.utc)
+
+    t_dep = at(dep, origin, "departure")
+    t_arr = at(arr, destination, "arrival")
+    if t_dep is not None and t_arr is not None:
+        for _ in range(3):
+            if t_arr > t_dep:
+                break
+            t_arr += _dt.timedelta(days=1)
+    z = lambda t: t.strftime("%Y-%m-%dT%H:%M:%SZ") if t is not None else None  # noqa: E731
+    return z(t_dep), z(t_arr)
+
+
+def hand_snapshot(record, dep_utc, arr_utc, now):
+    """A snapshot from hand-entered times, in the shape lookups write:
+    'arrived' when the flight's date has passed, else 'scheduled'. Nothing
+    was observed, so no history entry, event or last_checked is written."""
+    snap = map_flight({})
+    today = _as_utc(now).date()
+    d = _parse_date(record.get("date"))
+    snap.update({
+        "status": "arrived" if d is not None and d < today else "scheduled",
+        "origin": record.get("origin") or None,
+        "destination": record.get("destination") or None,
+        "scheduled_departure": dep_utc,
+        "scheduled_arrival": arr_utc,
+    })
+    return snap
 
 
 def sync_from_trips(store, fstore, now=None):

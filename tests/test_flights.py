@@ -321,12 +321,14 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(data["flights"], [])
 
     def test_manual_add_list_refresh_dormant_delete(self):
-        status, rec = self.req("POST", "/api/flights",
+        status, out = self.req("POST", "/api/flights",
                                {"airline": "AA", "flight_number": "101", "date": "2030-06-01",
                                 "origin": "ORD", "destination": "LHR"})
         self.assertEqual(status, 201)
+        rec = out["flight"]
         self.assertEqual(rec["ident"], "AAL101")
         self.assertTrue(rec["manual"])
+        self.assertFalse(out["already_tracked"])
         status, data = self.req("GET", "/api/flights")
         self.assertEqual([f["id"] for f in data["flights"]], ["AAL101-2030-06-01"])
         status, err = self.req("POST", "/api/flights/AAL101-2030-06-01/refresh")
@@ -653,9 +655,17 @@ class FlightsVisibilityTests(unittest.TestCase):
         return sorted(f["ident"] for f in self.base.ok(cookie, "GET", "/api/flights")["flights"])
 
     def test_only_people_who_can_open_the_trip_see_its_flight(self):
-        self.assertEqual(self.idents(self.olive), ["AAL101", "DAL9"])
+        # DAL9 was added by hand by the admin: it is the admin's, so the
+        # other accounts no longer see it (the 2026-12-04 manual-add rule).
+        self.assertEqual(self.idents(self.olive), ["AAL101"])
         self.assertEqual(self.idents(self.admin), ["AAL101", "DAL9"])
-        self.assertEqual(self.idents(self.nora), ["DAL9"])      # the hand-added flight only
+        self.assertEqual(self.idents(self.nora), [])
+
+    def test_hand_added_flights_without_an_owner_still_show_to_everyone(self):
+        fs = flights.FlightStore(self.base.dir)
+        fs.put(flights.new_record("UAL5", "2030-08-01", airline="UA", flight_number="5", manual=True))
+        self.assertIn("UAL5", self.idents(self.nora))
+        self.assertIn("UAL5", self.idents(self.olive))
 
     def test_writes_stay_admin_only(self):
         s, _ = self.base.call(self.olive, "POST", "/api/flights/AAL101-2030-06-01/refresh")
@@ -667,3 +677,208 @@ class FlightsVisibilityTests(unittest.TestCase):
         s, d = self.base.call(self.admin, "POST", "/api/flights",
                               {"airline": "AA", "flight_number": "101", "date": "2030-02-30"})
         self.assertEqual(s, 400, d)
+
+
+class ManualAddTests(unittest.TestCase):
+    """Adding a flight by hand (owner direction, 2026-12-04): POST
+    /api/flights by any signed-in account, owned by it, idempotent on
+    ident + date, through the normal lookup inside the live window and
+    with the typed times outside it. All names here are fictional."""
+
+    def setUp(self):
+        from unittest import mock
+        from tests.test_accounts import AccountsBase
+
+        class Base(AccountsBase):
+            env = dict(AccountsBase.env, WANDERLOST_FLIGHTAWARE_KEY="test-key-fixture")
+
+        self.base = Base("setUp")
+        self.base.setUp()
+        self.addCleanup(self.base.tearDown)
+        b = self.base
+        self.admin = b.bootstrap()
+        self.olive, self.olive_user = b.add_user(self.admin, "fictional-olive")
+        self.nora, _ = b.add_user(self.admin, "fictional-nora")
+        # No test here may reach a provider unless it installs a stub.
+        self.net = StubTransport([])
+        p = mock.patch.object(flights, "http_get_json", self.net)
+        p.start()
+        self.addCleanup(p.stop)
+        self.fs = flights.FlightStore(b.dir)
+
+    def add(self, cookie, body, status=201):
+        return self.base.ok(cookie, "POST", "/api/flights", body, status)
+
+    def idents(self, cookie, path="/api/flights"):
+        return sorted(f["ident"] for f in self.base.ok(cookie, "GET", path)["flights"])
+
+    def test_create_writes_a_manual_record_owned_by_the_caller(self):
+        out = self.add(self.olive, {"flight": "AA 101", "date": "2030-06-01",
+                                    "origin": "ord", "destination": "LHR"})
+        self.assertFalse(out["already_tracked"])
+        path = os.path.join(self.base.dir, "flights", "AAL101-2030-06-01.json")
+        self.assertTrue(os.path.isfile(path))
+        with open(path) as f:
+            rec = json.load(f)
+        self.assertTrue(rec["manual"])
+        self.assertIsNone(rec["trip"])
+        self.assertEqual(rec["owner"], self.olive_user["id"])
+        self.assertEqual((rec["origin"], rec["destination"]), ("ORD", "LHR"))
+        # Far ahead: no lookup, no times typed -> no snapshot, the window note.
+        self.assertIsNone(rec["snapshot"])
+        self.assertEqual(rec["lookup_note"], flights.FUTURE_NOTE)
+        self.assertEqual(self.net.calls, [])
+        # The record keeps the shape every other record has (plus its owner).
+        ref = flights.new_record("X1", "2030-01-01")
+        self.assertEqual(set(rec) - set(ref), {"owner"})
+        self.assertEqual(set(ref) - set(rec), set())
+
+    def test_icao_and_iata_forms_name_the_same_flight(self):
+        self.assertEqual(flights.parse_flight("AA 123"), ("AA", "123"))
+        self.assertEqual(flights.parse_flight("aal123"), ("AAL", "123"))
+        self.assertEqual(flights.parse_flight("B6 45"), ("B6", "45"))
+        self.assertIsNone(flights.parse_flight("12 345"))
+        self.assertIsNone(flights.parse_flight("American"))
+        a = self.add(self.olive, {"flight": "AA 123", "date": "2030-06-01"})
+        b = self.add(self.olive, {"flight": "AAL123", "date": "2030-06-01"}, 200)
+        self.assertEqual(a["flight"]["id"], "AAL123-2030-06-01")
+        self.assertTrue(b["already_tracked"])
+
+    def test_duplicate_create_returns_the_existing_record(self):
+        first = self.add(self.olive, {"flight": "DL 9", "date": "2030-07-01", "dep_time": "09:00",
+                                      "origin": "ATL"})
+        again = self.add(self.olive, {"flight": "DL9", "date": "2030-07-01"}, 200)
+        self.assertTrue(again["already_tracked"])
+        self.assertFalse(again["from_trip"])
+        self.assertEqual(again["flight"], first["flight"])
+        names = [n for n in os.listdir(self.fs.dir) if n.endswith(".json") and not n.startswith("_")]
+        self.assertEqual(names, ["DAL9-2030-07-01.json"])
+
+    def test_a_trip_flight_stays_the_trips(self):
+        b = self.base
+        trip = b.ok(self.olive, "POST", "/api/trips", {"name": "Fictional trip"}, 201)
+        b.ok(self.olive, "POST", "/api/trips/%s/flights" % trip["slug"],
+             {"airline": "AA", "flight_number": "101", "from_airport": "ORD",
+              "depart": "2030-06-01T14:00", "to_airport": "LHR", "arrive": "2030-06-02T05:30"}, 201)
+        # Not registered yet (nothing has read /api/flights): the add finds it anyway.
+        out = self.add(self.olive, {"flight": "AA 101", "date": "2030-06-01"}, 200)
+        self.assertTrue(out["already_tracked"])
+        self.assertTrue(out["from_trip"])
+        self.assertIn("trip", out["message"])
+        rec = self.fs.get("AAL101-2030-06-01")
+        self.assertFalse(rec["manual"])
+        self.assertEqual(rec["trip"]["slug"], trip["slug"])
+        self.assertNotIn("owner", rec)
+
+    def test_a_second_account_does_not_see_the_first_accounts_flight(self):
+        self.add(self.olive, {"flight": "UA 5", "date": "2030-08-01", "origin": "ORD", "destination": "SFO"})
+        self.assertEqual(self.idents(self.olive), ["UAL5"])
+        self.assertEqual(self.idents(self.nora), [])
+        self.assertEqual(self.idents(self.olive, "/api/flightlog"), ["UAL5"])
+        self.assertEqual(self.idents(self.nora, "/api/flightlog"), [])
+        s, _ = self.base.call(self.nora, "GET", "/api/flightlog/UAL5-2030-08-01")
+        self.assertEqual(s, 404)
+        # Nora adding the same flight learns only that it is taken.
+        s, d = self.base.call(self.nora, "POST", "/api/flights", {"flight": "UA 5", "date": "2030-08-01"})
+        self.assertEqual(s, 409, d)
+        self.assertNotIn("flight", d)
+        self.assertEqual(self.idents(self.admin), ["UAL5"])   # admins see every flight, as every trip
+
+    def test_a_past_flight_with_hand_entered_times_renders_them(self):
+        out = self.add(self.olive, {"flight": "AA 101", "date": "2020-01-10", "origin": "ORD",
+                                    "destination": "LHR", "dep_time": "18:00", "arr_time": "08:15"})
+        snap = out["flight"]["snapshot"]
+        # 18:00 in Chicago (UTC-6 in January); 08:15 in London the next morning.
+        self.assertEqual(snap["scheduled_departure"], "2020-01-11T00:00:00Z")
+        self.assertEqual(snap["scheduled_arrival"], "2020-01-11T08:15:00Z")
+        self.assertEqual(snap["status"], "arrived")
+        self.assertEqual(out["flight"]["lookup_note"], flights.HAND_NOTE)
+        self.assertIsNone(out["flight"]["last_checked"])       # nothing was observed
+        self.assertEqual(out["flight"]["history"], [])
+        self.assertEqual(self.net.calls, [])
+        log = self.base.ok(self.olive, "GET", "/api/flightlog")
+        e = next(x for x in log["flights"] if x["key"] == "AAL101-2020-01-10")
+        self.assertEqual(e["snapshot"]["scheduled_departure"], "2020-01-11T00:00:00Z")
+        self.assertEqual(e["status"], "arrived")
+        self.assertEqual(e["minutes"], 495)
+        # And the row shows them in each airport's own clock.
+        import shutil
+        import subprocess
+        gjs = shutil.which("gjs")
+        if not gjs:
+            self.skipTest("gjs (a JavaScript runtime) is not installed")
+        js = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                          "wanderlost", "static", "js", "flightsclaudelogic.js")
+        src = ("import * as F from 'file://%s';\n"
+               "const e = %s; const tz = (c) => (%s)[c];\n"
+               "print(JSON.stringify(F.rowTimes(e, tz)));\n") % (
+            js, json.dumps(e), json.dumps({k: v["tz"] for k, v in log["airports"].items()}))
+        fd, path = tempfile.mkstemp(suffix=".js")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(src)
+            r = subprocess.run([gjs, "-m", path], capture_output=True, text=True, timeout=30)
+        finally:
+            os.unlink(path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        t = json.loads(r.stdout.strip())
+        self.assertEqual((t["dep"]["date"], t["dep"]["time"]), ("2020-01-10", "6:00 PM"))
+        self.assertEqual((t["arr"]["date"], t["arr"]["time"]), ("2020-01-11", "8:15 AM"))
+        self.assertEqual(t["shift"], 1)
+
+    def test_a_future_flight_with_hand_entered_times_is_scheduled(self):
+        out = self.add(self.olive, {"flight": "UA 5", "date": "2030-08-01", "origin": "ORD",
+                                    "dep_time": "07:30"})
+        snap = out["flight"]["snapshot"]
+        self.assertEqual(snap["scheduled_departure"], "2030-08-01T12:30:00Z")
+        self.assertIsNone(snap["scheduled_arrival"])
+        self.assertEqual(snap["status"], "scheduled")
+        self.assertEqual(out["flight"]["lookup_note"], flights.HAND_NOTE)
+
+    def test_times_need_a_known_airport_and_a_clock_time(self):
+        s, d = self.base.call(self.olive, "POST", "/api/flights",
+                              {"flight": "AA 1", "date": "2030-06-01", "dep_time": "09:00"})
+        self.assertEqual(s, 400, d)
+        self.assertIn("origin", d["error"])
+        s, d = self.base.call(self.olive, "POST", "/api/flights",
+                              {"flight": "AA 1", "date": "2030-06-01", "origin": "ORD", "dep_time": "9am"})
+        self.assertEqual(s, 400, d)
+        s, d = self.base.call(self.olive, "POST", "/api/flights", {"flight": "American", "date": "2030-06-01"})
+        self.assertEqual(s, 400, d)
+        s, d = self.base.call(self.olive, "POST", "/api/flights",
+                              {"flight": "AA 1", "date": "2030-06-01", "origin": "CHICAGO"})
+        self.assertEqual(s, 400, d)
+        self.assertEqual(self.fs.list(), [])
+
+    def _today(self):
+        from wanderlost import scheduler
+        return scheduler.now_local().date().isoformat()
+
+    def test_an_in_window_create_goes_through_the_lookup(self):
+        today = self._today()
+        self.net.routes.append(("/flights/AAL101", (200, {"flights": [aero_fixture(
+            scheduled_out=today + "T14:00:00Z", estimated_out=today + "T14:00:00Z",
+            scheduled_in=today + "T22:30:00Z", estimated_in=today + "T22:30:00Z")]})))
+        out = self.add(self.olive, {"flight": "AA 101", "date": today, "origin": "ORD",
+                                    "dep_time": "01:00"})              # typed times lose to live data
+        self.assertEqual(len([u for u in self.net.calls if "/flights/AAL101" in u]), 1)
+        rec = out["flight"]
+        self.assertTrue(rec["manual"])
+        self.assertEqual(rec["snapshot"]["scheduled_departure"], today + "T14:00:00Z")
+        self.assertEqual(rec["snapshot"]["departure_gate"], "K19")
+        self.assertIsNotNone(rec["last_checked"])
+        self.assertIsNone(rec["lookup_note"])
+        self.assertEqual(self.fs.get(rec["id"])["snapshot"]["departure_gate"], "K19")
+        # It counted against the same budget as every other lookup.
+        self.assertGreaterEqual(self.fs.usage(today)["count"], 1)
+
+    def test_an_in_window_create_respects_the_caps(self):
+        today = self._today()
+        u = {"date": today, "count": flights.DAILY_CAP, "month": today[:7], "month_count": flights.DAILY_CAP}
+        with open(os.path.join(self.fs.dir, "_usage.json"), "w") as f:
+            json.dump(u, f)
+        out = self.add(self.olive, {"flight": "AA 101", "date": today})
+        self.assertEqual(self.net.calls, [])                    # no lookup past the cap
+        self.assertIn("cap", out["message"])
+        self.assertIsNone(out["flight"]["snapshot"])
+        self.assertEqual(self.fs.usage(today)["count"], flights.DAILY_CAP)

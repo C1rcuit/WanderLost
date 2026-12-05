@@ -1500,7 +1500,8 @@ class Handler(BaseHTTPRequestHandler):
     def flights_api(self, method, parts):
         """The Flights tab's data (phase E1). Tracked flights live in
         DATA_DIR/flights, auto-registered from trips on read; live status
-        only when a FlightAware key is configured. Writes are the
+        only when a FlightAware key is configured. Any account may add a
+        flight by hand (add_flight; it is theirs); refresh and delete are the
         admin's: a refresh spends real lookup quota."""
         app = self.app
         fstore = flights.FlightStore(app.store.root)
@@ -1509,35 +1510,12 @@ class Handler(BaseHTTPRequestHandler):
         if parts == []:
             if method == "GET":
                 flights.sync_from_trips(app.store, fstore, now=stamp)
-                # The same visibility rule as /api/flightlog: a flight that
-                # belongs to a trip shows only to someone who may open that
-                # trip; flights added by hand (no trip) show to everyone.
-                visible = [r for r in fstore.list()
-                           if not (r.get("trip") or {}).get("slug") or self.can_see(r["trip"]["slug"])]
+                # The same visibility rule as /api/flightlog (flight_visible).
+                visible = [r for r in fstore.list() if self.flight_visible(r)]
                 return self.send_json(200, {"configured": bool(app.config.flightaware_key),
                                             "flights": visible})
             if method == "POST":
-                self.require_admin()
-                data = self.read_json()
-                if not isinstance(data, dict):
-                    raise StoreError(400, "expected a JSON object")
-                airline = str(data.get("airline") or "").strip()
-                number = str(data.get("flight_number") or "").strip()
-                date = str(data.get("date") or "").strip()
-                ident = flights.build_ident(airline, number)
-                if not ident:
-                    raise StoreError(400, "an airline and a flight number are required")
-                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) or flights._parse_date(date) is None:
-                    raise StoreError(400, "a date (YYYY-MM-DD) is required")
-                rec = fstore.get(flights.flight_id(ident, date))
-                if rec is None:
-                    rec = flights.new_record(
-                        ident, date, airline=airline, flight_number=number,
-                        origin=str(data.get("origin") or "").strip().upper(),
-                        destination=str(data.get("destination") or "").strip().upper(),
-                        manual=True, now=stamp)
-                    fstore.put(rec)
-                return self.send_json(201, rec)
+                return self.add_flight(fstore, now, stamp)
             raise StoreError(405, "method not allowed")
         if len(parts) == 1 and method == "DELETE":
             self.require_admin()
@@ -1556,6 +1534,89 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {"flight": fstore.get(parts[0]), "message": msg, "lookups": used})
         raise StoreError(404, "not found")
 
+    def flight_visible(self, rec):
+        """Who sees a tracked flight: one that belongs to a trip, whoever may
+        open that trip; one added by hand, the account that added it (and
+        admins, who see every trip too). Hand-added records from before
+        accounts owned them carry no owner and show to everyone, as before."""
+        link = rec.get("trip") or {}
+        if link.get("slug"):
+            return self.can_see(link["slug"])
+        owner = rec.get("owner")
+        return not owner or owner == self.principal.id or self.principal.is_admin
+
+    def add_flight(self, fstore, now, stamp):
+        """POST /api/flights: track a flight that is not on a trip, owned by
+        the caller. Body: {flight: "AA 123" | "AAL123"} (or the older
+        {airline, flight_number}), date (local departure, YYYY-MM-DD), and
+        optionally origin, destination (IATA) and dep_time, arr_time (HH:MM
+        at each airport). Idempotent on ident + date: an existing record
+        comes back with already_tracked, never a second one. Inside the live
+        window the normal lookup runs (same caps and counter as every other
+        lookup); outside it, or when no lookup filled it, the hand-entered
+        times become the snapshot."""
+        app = self.app
+        data = self.read_json()
+        if not isinstance(data, dict):
+            raise StoreError(400, "expected a JSON object")
+        text = str(data.get("flight") or "").strip()
+        if text:
+            parsed = flights.parse_flight(text)
+            if not parsed:
+                raise StoreError(400, "write the flight as an airline code and number, like AA 123 or AAL123")
+            airline, number = parsed
+        else:
+            airline = str(data.get("airline") or "").strip()
+            number = str(data.get("flight_number") or "").strip()
+        date = str(data.get("date") or "").strip()
+        ident = flights.build_ident(airline, number)
+        if not ident:
+            raise StoreError(400, "an airline and a flight number are required")
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) or flights._parse_date(date) is None:
+            raise StoreError(400, "a date (YYYY-MM-DD) is required")
+        ends = {}
+        for k in ("origin", "destination"):
+            v = str(data.get(k) or "").strip().upper()
+            if v and not re.fullmatch(r"[A-Z]{3}", v):
+                raise StoreError(400, "%s must be a three-letter airport code" % k)
+            ends[k] = v
+        dep = str(data.get("dep_time") or "").strip()
+        arr = str(data.get("arr_time") or "").strip()
+        try:
+            dep_utc, arr_utc = flights.hand_times(date, ends["origin"], ends["destination"], dep, arr)
+        except ValueError as e:
+            raise StoreError(400, str(e))
+        rec = flights.new_record(ident, date, airline=airline, flight_number=number,
+                                 origin=ends["origin"], destination=ends["destination"],
+                                 manual=True, now=stamp)
+        rec["owner"] = self.principal.id
+        # Trips first, so a flight that is on a trip but not yet registered
+        # is found as the trip's record (the trip link stays the source)
+        # rather than claimed here as a hand-added one.
+        flights.sync_from_trips(app.store, fstore, now=stamp)
+        existing = fstore.add(rec)
+        if existing is not None:
+            if not self.flight_visible(existing):
+                raise StoreError(409, "this flight is already tracked by another account")
+            from_trip = bool((existing.get("trip") or {}).get("slug"))
+            return self.send_json(200, {
+                "flight": existing, "already_tracked": True, "from_trip": from_trip,
+                "message": ("Already tracked from a trip — the trip's flight stays the source"
+                            if from_trip else "Already tracked")})
+        message = "Added"
+        state = flights.window_state(date, now)
+        if state is None and app.config.flightaware_key:
+            provider = flights.FlightAwareProvider(app.config.flightaware_key)
+            _used, message = flights.refresh_record(fstore, provider, rec, now)
+        elif state is not None:
+            rec["lookup_note"] = flights.window_note(state)
+        if not rec.get("snapshot") and (dep_utc or arr_utc):
+            rec["snapshot"] = flights.hand_snapshot(rec, dep_utc, arr_utc, now)
+            rec["lookup_note"] = flights.HAND_NOTE if state is not None else flights.HAND_NOTE_UNTRACKED
+        fstore.put(rec)
+        return self.send_json(201, {"flight": rec, "already_tracked": False, "from_trip": False,
+                                    "message": message})
+
     def flightlog_api(self, method, parts):
         """Claude's Flights subtab (phase E2): read-only. The list with its
         stats, and one flight's detail, derived from the trips the caller
@@ -1570,7 +1631,8 @@ class Handler(BaseHTTPRequestHandler):
         # The same idempotent registration the other subtab runs on read
         # (it writes no lookups and no snapshots).
         flights.sync_from_trips(app.store, fstore, now=now.replace(microsecond=0).isoformat())
-        entries = flightlog.gather(app.store, fstore, can_see=self.can_see)
+        entries = flightlog.gather(app.store, fstore, can_see=self.can_see,
+                                  can_see_record=self.flight_visible)
         configured = bool(app.config.flightaware_key)
         if parts == []:
             today = now.date().isoformat()
