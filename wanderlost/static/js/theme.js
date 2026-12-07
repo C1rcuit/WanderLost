@@ -187,17 +187,91 @@ const phoneLayout = () => [
     'Saved in this browser only.'),
 ];
 
+let settingsSeq = 0;
+
+/** The Settings dialog: a category nav (a vertical tab list; a scrolling
+ *  strip above the pane on narrow screens) and one pane showing the chosen
+ *  category. `cats` is [key, label, build, ownHeading] rows in nav order; each pane is
+ *  built on its first selection and then kept, hidden while another is shown,
+ *  so a panel's state, its save-on-change handlers and the jobs refresh (which
+ *  stops once its node leaves the page) live as long as the dialog. */
+function settingsDialog(cats, first) {
+  const id = 'wl-set-' + (++settingsSeq);
+  const tabs = el('div', { class: 'settings-nav', role: 'tablist', 'aria-label': 'Settings categories' });
+  const panes = el('div', { class: 'settings-panes' });
+  const built = {};
+  const select = (key, focus) => {
+    if (!built[key]) {
+      const [, label, build, ownHeading] = cats.find((c) => c[0] === key);
+      built[key] = el('div', { class: 'appearance settings-pane', role: 'tabpanel', id: id + '-' + key + '-pane',
+        'aria-labelledby': id + '-' + key }, ownHeading ? null : el('h4', { class: 'form-heading' }, label), build());
+      panes.append(built[key]);
+    }
+    for (const k in built) built[k].hidden = k !== key;
+    tabs.querySelectorAll('[role="tab"]').forEach((t) => {
+      const on = t.dataset.key === key;
+      t.setAttribute('aria-selected', String(on));
+      t.tabIndex = on ? 0 : -1;
+      if (on) { if (focus) t.focus(); t.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }
+    });
+  };
+  for (const [key, label] of cats) {
+    tabs.append(el('button', { type: 'button', class: 'settings-tab', role: 'tab', id: id + '-' + key,
+      'aria-controls': id + '-' + key + '-pane', dataset: { key }, onclick: () => select(key) }, label));
+  }
+  // Arrow keys (either axis, as the strip turns horizontal on phones), Home
+  // and End move between categories, as in any tab list.
+  tabs.addEventListener('keydown', (e) => {
+    const all = [...tabs.querySelectorAll('[role="tab"]')];
+    const i = all.indexOf(document.activeElement);
+    if (i < 0) return;
+    const to = { ArrowDown: i + 1, ArrowRight: i + 1, ArrowUp: i - 1, ArrowLeft: i - 1, Home: 0, End: all.length - 1 }[e.key];
+    if (to == null) return;
+    e.preventDefault();
+    select(all[(to + all.length) % all.length].dataset.key, true);
+  });
+  modal('Settings', el('div', { class: 'settings-shell' }, tabs, panes),
+    [{ label: 'Done', class: 'primary', onclick: () => true }], { noFocus: true, wide: true });
+  select(first);
+}
+
 export function openAppearance() {
   // App settings are everyone's, so only admins change them (the server
-  // refuses anyone else); other accounts see their own account only.
+  // refuses anyone else); other accounts see their own account and the
+  // per-browser layout only: no appearance, categories, data, jobs or admin.
   if (state.me && !state.me.user.is_admin) {
-    modal('Settings', el('div', { class: 'appearance' },
-      el('h4', { class: 'form-heading' }, 'Your account'), accountPanel(),
-      el('h4', { class: 'form-heading' }, 'Layout'), phoneLayout(),
-      el('p', { class: 'small muted' }, 'Appearance, categories, jobs and the trash are managed by an admin for everyone.')),
-    [{ label: 'Done', class: 'primary', onclick: () => true }], { noFocus: true });
+    settingsDialog([
+      ['account', 'Account', () => [accountPanel(),
+        el('p', { class: 'small muted' }, 'Appearance, categories, jobs and the trash are managed by an admin for everyone.')]],
+      ['layout', 'Layout', () => phoneLayout()],
+    ], 'account');
     return;
   }
+  settingsDialog([
+    ['appearance', 'Appearance', appearancePane],
+    ['categories', 'Categories', () => categoriesPanel(), true],  // the panel carries its own label
+    ['account', 'Account', () => accountPanel()],
+    ['data', 'Data', () => [backupPanel(), el('h4', { class: 'form-heading' }, 'Trash'), trashPanel()]],
+    ['jobs', 'Jobs', () => jobsPanel()],
+    ['admin', 'Admin', adminPane],
+  ], 'appearance');
+}
+
+/** Admin: the accounts list (when this sign-in mode has accounts), the
+ *  admin panel button, and the shared password (when one is configured). */
+function adminPane() {
+  const bg = breakGlassPanel();
+  return [
+    state.me && state.me.accounts ? [el('h4', { class: 'form-heading' }, 'Accounts'), adminPanel()] : null,
+    el('h4', { class: 'form-heading' }, 'Admin panel'),
+    adminPanelButton(),
+    bg ? [el('h4', { class: 'form-heading' }, 'Shared password'), bg] : null,
+  ];
+}
+
+/** Appearance: mode, palettes and accent (saved for everyone), then the
+ *  per-browser phone layout. */
+function appearancePane() {
   const swatchRow = el('div', { class: 'swatches', role: 'group', 'aria-label': 'Accent colour' });
   const picker = el('input', { type: 'color', class: 'accent-input', 'aria-label': 'Custom accent colour',
     value: theme.accent || getComputedStyle(root).getPropertyValue('--accent').trim() || '#2563b8' });
@@ -220,8 +294,7 @@ export function openAppearance() {
   picker.addEventListener('change', () => pickAccent(picker.value));
   markSwatches();
 
-  const body = el('div', { class: 'appearance' },
-    el('h4', { class: 'form-heading' }, 'Appearance'),
+  return [
     segmented('Mode', MODES, theme.mode, (v) => save({ mode: v })),
     segmented('Light palette', Object.entries(LIGHT_PALETTES), theme.light, (v) => save({ light: v })),
     segmented('Dark palette', Object.entries(DARK_PALETTES), theme.dark, (v) => save({ dark: v })),
@@ -231,21 +304,7 @@ export function openAppearance() {
       'System mode follows this device\'s light or dark setting.'),
     el('h4', { class: 'form-heading' }, 'Layout'),
     phoneLayout(),
-    el('h4', { class: 'form-heading' }, 'Map'),
-    categoriesPanel(),
-    el('h4', { class: 'form-heading' }, 'Jobs'),
-    jobsPanel(),
-    el('h4', { class: 'form-heading' }, 'Data'),
-    backupPanel(),
-    el('h4', { class: 'form-heading' }, 'Trash'),
-    trashPanel(),
-    el('h4', { class: 'form-heading' }, 'Your account'),
-    accountPanel(),
-    state.me && state.me.accounts ? [el('h4', { class: 'form-heading' }, 'Accounts'), adminPanel()] : null,
-    el('h4', { class: 'form-heading' }, 'Admin'),
-    adminPanelButton(),
-    breakGlassPanel() ? [el('h4', { class: 'form-heading' }, 'Shared password'), breakGlassPanel()] : null);
-  modal('Settings', body, [{ label: 'Done', class: 'primary', onclick: () => true }], { noFocus: true });
+  ];
 }
 
 export const appearanceButton = () => btn('Settings', openAppearance, 'small topbar-btn settings-btn','Appearance (theme, mode, accent), map categories, background jobs, the full backup and the trash');

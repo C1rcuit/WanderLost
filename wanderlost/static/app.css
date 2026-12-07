@@ -915,6 +915,28 @@ select { color: var(--text); background: var(--surface); border: 1px solid var(-
 .accent-input, .cat-color { width: 44px; height: 32px; padding: 2px; cursor: pointer; border: 1px solid var(--border);
   border-radius: var(--radius-s); background: var(--surface); flex: none; }
 .appearance .form-heading { margin: 0; }
+/* Settings: the category nav on the left, the chosen category's pane on the
+ * right (theme.js settingsDialog). Both columns may shrink (minmax(0, …)); the
+ * pane keeps a floor height so switching categories does not make the dialog
+ * jump. At 640px and under the nav becomes a strip above the pane that
+ * scrolls sideways inside itself, never widening the dialog. */
+.settings-shell { display: grid; grid-template-columns: minmax(0, 11rem) minmax(0, 1fr); gap: 20px; min-width: 0; }
+.settings-nav { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding-right: 12px; border-right: 1px solid var(--border); }
+.settings-tab { font: inherit; font-size: .92rem; text-align: left; color: var(--text); background: transparent; border: 0;
+  border-radius: var(--radius-m); padding: 9px 12px; min-height: 40px; cursor: pointer; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; }
+.settings-tab:hover { background: var(--hover); }
+.settings-tab[aria-selected="true"] { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
+.settings-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.settings-panes { min-width: 0; min-height: min(420px, 60vh); }
+.settings-pane[hidden] { display: none; }
+@media (max-width: 640px) {
+  .settings-shell { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+  .settings-nav { flex-direction: row; flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-x: contain;
+    padding: 0 0 8px; border-right: 0; border-bottom: 1px solid var(--border); scrollbar-width: thin; }
+  .settings-tab { flex: none; text-align: center; overflow: visible; }
+  .settings-panes { min-height: 0; }
+}
 .cat-list { display: grid; gap: 6px; }
 .cat-row { display: flex; gap: 8px; align-items: center; }
 .cat-name { font: inherit; font-size: .92rem; flex: 1; min-width: 0; color: var(--text); background: var(--surface);

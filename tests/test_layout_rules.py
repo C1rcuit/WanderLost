@@ -357,5 +357,86 @@ class DialogFitTests(unittest.TestCase):
         self.assertIn("width: min(560px, calc(100vw - 24px))", own_rule(self.css, ".search-panel"))
 
 
+
+class SettingsNavTests(unittest.TestCase):
+    """Settings is a category nav and one pane (theme.js settingsDialog):
+    admins get Appearance, Categories, Account, Data, Jobs, Admin; any other
+    account gets Account and Layout only, and nothing admin-managed is built
+    for it. The nav is a tab list of real buttons; at 640px and under it is a
+    strip above the pane that scrolls inside itself."""
+
+    def setUp(self):
+        self.js = read("js", "theme.js")
+        opener = self.js[self.js.index("export function openAppearance("):self.js.index("function adminPane(")]
+        self.user = opener[:opener.index("return;")]
+        self.admin = opener[opener.index("return;"):]
+        self.dialog = self.js[self.js.index("function settingsDialog("):self.js.index("export function openAppearance(")]
+        self.css = read("app.css")
+
+    @staticmethod
+    def keys(src):
+        return re.findall(r"\['(\w+)', '([^']+)', ", src)
+
+    def test_admin_categories_in_order(self):
+        self.assertEqual(self.keys(self.admin), [
+            ("appearance", "Appearance"), ("categories", "Categories"), ("account", "Account"),
+            ("data", "Data"), ("jobs", "Jobs"), ("admin", "Admin")])
+        self.assertIn("], 'appearance');", self.admin)  # the default selection
+
+    def test_admin_panes_hold_every_panel(self):
+        for call in ("appearancePane", "categoriesPanel()", "accountPanel()", "backupPanel()", "trashPanel()",
+                     "jobsPanel()", "adminPane"):
+            self.assertIn(call, self.admin, call)
+        admin = self.js[self.js.index("function adminPane("):self.js.index("function appearancePane(")]
+        self.assertIn("state.me && state.me.accounts ? [", admin)  # still conditional
+        self.assertIn("adminPanelButton()", admin)
+        self.assertEqual(admin.count("breakGlassPanel()"), 1)
+        self.assertIn("bg ? [", admin)  # only when it has content
+        pane = self.js[self.js.index("function appearancePane("):]
+        for s in ("segmented('Mode'", "'Light palette'", "'Dark palette'", "'Accent'", "picker.addEventListener('input'", "phoneLayout()"):
+            self.assertIn(s, pane, s)
+
+    def test_non_admin_sees_account_and_layout_only(self):
+        self.assertIn("if (state.me && !state.me.user.is_admin) {", self.user)
+        self.assertEqual(self.keys(self.user), [("account", "Account"), ("layout", "Layout")])
+        self.assertIn("], 'account');", self.user)
+        self.assertIn("managed by an admin for everyone", self.user)
+        for leak in ("appearancePane", "categoriesPanel", "jobsPanel", "backupPanel", "trashPanel", "adminPane",
+                     "adminPanel", "breakGlassPanel", "segmented(", "'Appearance'", "'Admin'", "'Jobs'", "'Data'"):
+            self.assertNotIn(leak, self.user, leak)
+
+    def test_nav_is_an_accessible_tab_list(self):
+        d = self.dialog
+        self.assertIn("role: 'tablist'", d)
+        self.assertIn("el('button', { type: 'button', class: 'settings-tab', role: 'tab'", d)
+        self.assertIn("t.setAttribute('aria-selected', String(on))", d)
+        self.assertIn("'aria-controls'", d)
+        self.assertIn("role: 'tabpanel'", d)
+        self.assertIn("'aria-labelledby'", d)
+        for key in ("ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Home", "End"):
+            self.assertIn(key + ":", d)
+        self.assertIn(".settings-tab:focus-visible { outline: 2px solid var(--accent)", self.css)
+        self.assertIn('.settings-tab[aria-selected="true"]', self.css)
+
+    def test_one_pane_shown_built_once_and_the_dialog_is_wide(self):
+        d = self.dialog
+        self.assertIn("if (!built[key]) {", d)  # lazily, once per open
+        self.assertIn("built[k].hidden = k !== key", d)
+        self.assertIn(".settings-pane[hidden] { display: none; }", self.css)  # beats .appearance's display: grid
+        self.assertIn("{ noFocus: true, wide: true }", d)
+        self.assertIn("label: 'Done'", d)
+
+    def test_columns_shrink_and_the_strip_scrolls_inside_itself(self):
+        self.assertIn("grid-template-columns: minmax(0, 11rem) minmax(0, 1fr)", own_rule(self.css, ".settings-shell"))
+        self.assertIn("min-width: 0", own_rule(self.css, ".settings-panes"))
+        narrow = media_block(self.css[self.css.index(".settings-shell {"):], "max-width: 640px")
+        self.assertIn("grid-template-columns: minmax(0, 1fr)", own_rule(narrow, ".settings-shell"))
+        nav = own_rule(narrow, ".settings-nav")
+        self.assertIn("flex-direction: row", nav)
+        self.assertIn("flex-wrap: nowrap", nav)
+        self.assertIn("overflow-x: auto", nav)
+        self.assertIn("min-width: 0", own_rule(self.css, ".settings-nav"))
+        self.assertNotRegex(self.dialog, r"\.innerHTML|insertAdjacentHTML")
+
 if __name__ == "__main__":
     unittest.main()
