@@ -44,13 +44,14 @@ class LoginLogTests(PanelBase):
         self.assertEqual(s, 303)
         self.assertIsNotNone(cookie)
         rows = [r for r in admin_file(self.dir, "logins.jsonl") if r["username"] == "fictional-olive"]
-        fail = rows[-3]
+        # The setup code signed olive in (2FA is off on a fresh install).
+        self.assertEqual((rows[-3]["result"], rows[-3]["method"]), ("success", "setup code"))
+        fail = rows[-2]
         self.assertEqual((fail["result"], fail["method"], fail["ip"]), ("failure", "password", "127.0.0.1"))
         self.assertIn("wrong", fail["reason"])
-        self.assertEqual((rows[-2]["result"], rows[-2]["second_factor"]), ("pending", "required"))
         ok = rows[-1]
         self.assertEqual((ok["result"], ok["method"], ok["ip"], ok["second_factor"]),
-                         ("success", "password", "127.0.0.1", "passed"))
+                         ("success", "password", "127.0.0.1", "not required"))
         self.assertNotIn(PW, json.dumps(rows))  # never the password
         # The panel shows them, newest first, with totals.
         view = self.panel("logins")

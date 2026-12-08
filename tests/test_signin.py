@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
 from tests.test_accounts import BREAK_GLASS, PW, AccountsBase
-from tests.test_app import cookie_value, form_post, sign_in, two_factor_code
+from tests.test_app import cookie_value, form_post, require_two_factor, sign_in, two_factor_code
 from wanderlost import auth, oidc, totp
 
 CLIENT_ID = "wanderlost-test"
@@ -496,7 +496,7 @@ class OIDCOffTests(AccountsBase):
         self.assertEqual(self.srv.request("GET", "/oidc/start", raw=True)[0], 404)
         self.assertEqual(self.srv.request("GET", "/oidc/callback?state=x&code=y", raw=True)[0], 404)
         s, _, r = form_post(self.srv, "/login", {"username": "fictional-ada", "password": PW})
-        self.assertEqual((s, r.getheader("Location")), (303, "/login/2fa"))
+        self.assertEqual((s, r.getheader("Location")), (303, "/"))  # 2FA is off by default
         self.assertEqual(self.srv.httpd.app.config.oidc.enabled, False)
 
 
@@ -533,8 +533,10 @@ class LocalOnlyTests(OIDCBase):
                 self.assertEqual(s, 403, (method, path))
 
     def test_pending_code_step_cannot_be_finished_from_outside(self):
+        require_two_factor(self.srv, "fictional-ada")
         s, _, r = form_post(self.srv, "/login", {"username": "fictional-ada", "password": PW})
         pending = cookie_value(r, "wl_2fa")
+        self.assertIsNotNone(pending)
         s, _, _ = self.srv.request("GET", "/login/2fa", headers=dict(PUBLIC, Cookie=pending), raw=True)
         self.assertEqual(s, 403)
 
@@ -553,26 +555,34 @@ class LocalOnlyTests(OIDCBase):
 # -- TOTP -------------------------------------------------------------------------------------------------
 
 class TwoFactorTests(AccountsBase):
+    """The code step for an account with 2FA on and enrolled, and enrolment
+    itself, which happens after a password sign-in (/two-step), never
+    instead of one. Defaults, switches and migration: test_two_factor.py."""
+
     def setUp(self):
         super().setUp()
         self.admin = self.bootstrap("fictional-ada")
-        d = self.ok(self.admin, "POST", "/api/users", {"username": "fictional-bert"}, 201)
-        self.bert_id = d["user"]["id"]
+        d = self.ok(self.admin, "POST", "/api/users", {"username": "fictional-grace"}, 201)
+        self.grace_id = d["user"]["id"]
         s, _, self.redeemed = form_post(self.srv, "/redeem", {"token": d["token"], "password": PW, "confirm": PW})
-        self.assertEqual((s, self.redeemed.getheader("Location")), (303, "/login/2fa"))
+        self.assertEqual((s, self.redeemed.getheader("Location")), (303, "/"))  # 2FA off: straight in
+        # The admin turns 2FA on, for everyone and then for Grace.
+        self.assertTrue(self.ok(self.admin, "PUT", "/api/admin/auth", {"two_factor": True})["two_factor"])
+        self.assertTrue(self.ok(self.admin, "PATCH", "/api/users/" + self.grace_id, {"two_factor": True})["user"]
+                        ["two_factor"])
 
     def page(self, pending):
         _, body, r = self.srv.request("GET", "/login/2fa", headers={"Cookie": pending}, raw=True)
         token = re.search(rb'name="form_token" value="([^"]+)"', body).group(1).decode()
         return body, token, "; ".join([pending, cookie_value(r, "wl_form")])
 
-    def post_code(self, jar, token, code, t=None):
+    def post_code(self, jar, token, code, t=None, path="/login/2fa"):
         data = urllib.parse.urlencode({"code": code, "form_token": token}).encode()
         with mock.patch.object(totp, "clock", (lambda: t) if t else totp.clock):
-            return self.srv.request("POST", "/login/2fa", data, {"Content-Type": "application/x-www-form-urlencoded",
-                                                                "Cookie": jar}, raw=True)
+            return self.srv.request("POST", path, data, {"Content-Type": "application/x-www-form-urlencoded",
+                                                         "Cookie": jar}, raw=True)
 
-    def password_step(self, username="fictional-bert"):
+    def password_step(self, username="fictional-grace"):
         s, _, r = form_post(self.srv, "/login", {"username": username, "password": PW})
         self.assertEqual((s, r.getheader("Location")), (303, "/login/2fa"))
         self.assertIsNone(cookie_value(r, "wl_session"))
@@ -581,48 +591,71 @@ class TwoFactorTests(AccountsBase):
         self.assertIn("HttpOnly", c)
         return cookie_value(r, "wl_2fa")
 
-    def enroll(self, pending):
-        body, token, jar = self.page(pending)
-        secret = re.search(rb'data-secret="([A-Z2-7]+)"', body).group(1).decode()
-        self.assertIn(b"otpauth://totp/Wanderlost:fictional-bert?", body)
-        code, t = two_factor_code(self.srv, self.bert_id, secret)
-        s, _, r = self.post_code(jar, token, code, t)
-        self.assertEqual(s, 303)
-        return secret, cookie_value(r, "wl_session"), r
+    def offered(self):
+        """Grace signs in on her password alone and is sent to the offer."""
+        s, _, r = form_post(self.srv, "/login", {"username": "fictional-grace", "password": PW})
+        self.assertEqual((s, r.getheader("Location")), (303, "/two-step"))
+        self.assertIsNone(cookie_value(r, "wl_2fa"))
+        return cookie_value(r, "wl_session")
 
-    def test_enrollment_required_before_any_session(self):
-        pending = cookie_value(self.redeemed, "wl_2fa")
-        self.assertEqual(self.srv.request("GET", "/api/trips", headers={"Cookie": pending})[0], 401)
-        body, token, jar = self.page(pending)
-        self.assertIn(b"data-secret=", body)
-        # A wrong code stores nothing and signs nobody in.
-        s, body, r = self.post_code(jar, token, "000000")
+    def offer_page(self, session):
+        s, body, r = self.srv.request("GET", "/two-step", headers={"Cookie": session}, raw=True)
+        self.assertEqual(s, 200)
+        token = re.search(rb'name="form_token" value="([^"]+)"', body).group(1).decode()
+        secret = re.search(rb'data-secret="([A-Z2-7]+)"', body).group(1).decode()
+        return body, secret, token, "; ".join([session, cookie_value(r, "wl_form")])
+
+    def enroll(self):
+        session = self.offered()
+        body, secret, token, jar = self.offer_page(session)
+        self.assertIn(b"otpauth://totp/Wanderlost:fictional-grace?", body)
+        code, t = two_factor_code(self.srv, self.grace_id, secret)
+        s, _, r = self.post_code(jar, token, code, t, "/two-step")
+        self.assertEqual((s, r.getheader("Location")), (303, "/"))
+        return secret, session
+
+    def test_enrolment_is_offered_after_sign_in_and_stored_only_when_confirmed(self):
+        session = self.offered()
+        self.assertEqual(self.call(session, "GET", "/api/trips")[0], 200)  # already signed in
+        body, secret, token, jar = self.offer_page(session)
+        self.assertIn(b'href="/"', body)
+        self.assertIn(b"Skip for now", body)
+        # A wrong code stores nothing.
+        s, body, r = self.post_code(jar, token, "000000", path="/two-step")
         self.assertEqual(s, 200)
         self.assertIn(b"not right", body)
-        self.assertIsNone(cookie_value(r, "wl_session"))
         self.assertNotIn("totp_secret", self.user_record())
-        secret, cookie, r = self.enroll(pending)
-        self.assertIn("wl_2fa=;", " ".join(r.msg.get_all("Set-Cookie")))  # the pending cookie is cleared
-        self.assertEqual(self.call(cookie, "GET", "/api/trips")[0], 200)
+        # The same key is shown again until it is confirmed.
+        self.assertEqual(self.offer_page(session)[1], secret)
+        code, t = two_factor_code(self.srv, self.grace_id, secret)
+        s, _, r = self.post_code(jar, token, code, t, "/two-step")
+        self.assertEqual((s, r.getheader("Location")), (303, "/"))
         self.assertEqual(self.user_record()["totp_secret"], secret)
         # The secret never leaves through the API.
-        for path in ("/api/users", "/api/me", "/api/users/directory"):
+        for path in ("/api/users", "/api/me", "/api/users/directory", "/api/admin/auth"):
             self.assertNotIn(secret.encode(), self.call(self.admin, "GET", path, raw=True)[1], path)
         self.assertTrue(next(u for u in self.ok(self.admin, "GET", "/api/users")["users"]
-                             if u["id"] == self.bert_id)["has_totp"])
+                             if u["id"] == self.grace_id)["has_totp"])
+        # Enrolled: the offer is over.
+        s, _, r = self.srv.request("GET", "/two-step", headers={"Cookie": session}, raw=True)
+        self.assertEqual((s, r.getheader("Location")), (303, "/"))
 
     def test_next_sign_in_asks_for_the_code_only(self):
-        secret, _, _ = self.enroll(cookie_value(self.redeemed, "wl_2fa"))
+        secret, _ = self.enroll()
         body, token, jar = self.page(self.password_step())
         self.assertNotIn(b"data-secret", body)
         self.assertNotIn(secret.encode(), body)
-        code, t = two_factor_code(self.srv, self.bert_id, secret)
+        # A wrong code is refused; the right one signs in.
+        s, body, r = self.post_code(jar, token, "000000")
+        self.assertEqual(s, 200)
+        self.assertIsNone(cookie_value(r, "wl_session"))
+        code, t = two_factor_code(self.srv, self.grace_id, secret)
         s, _, r = self.post_code(jar, token, code, t)
-        self.assertEqual(s, 303)
+        self.assertEqual((s, r.getheader("Location")), (303, "/"))
         self.assertIsNotNone(cookie_value(r, "wl_session"))
 
     def test_code_window_and_replay(self):
-        secret, _, _ = self.enroll(cookie_value(self.redeemed, "wl_2fa"))
+        secret, _ = self.enroll()
         last = self.user_record()["totp_last_step"]
         t = (last + 5) * totp.STEP + 10
         # The code from two steps ago is outside the window.
@@ -644,7 +677,7 @@ class TwoFactorTests(AccountsBase):
         self.assertEqual(self.post_code(jar, token, totp.code_at(secret, t - totp.STEP), t)[0], 200)
 
     def test_too_many_wrong_codes_needs_the_password_again(self):
-        self.enroll(cookie_value(self.redeemed, "wl_2fa"))
+        self.enroll()
         pending = self.password_step()
         _, token, jar = self.page(pending)
         for i in range(auth.PENDING_2FA_TRIES):
@@ -655,7 +688,8 @@ class TwoFactorTests(AccountsBase):
         self.assertEqual((s, r.getheader("Location")), (303, "/login"))
 
     def test_expired_pending_sign_in(self):
-        pending = self.password_step("fictional-ada")
+        self.enroll()
+        pending = self.password_step()
         later = time.time() + auth.PENDING_2FA_TTL + 5
         with mock.patch("wanderlost.auth.time.time", lambda: later):
             s, _, r = self.srv.request("GET", "/login/2fa", headers={"Cookie": pending}, raw=True)
@@ -667,25 +701,36 @@ class TwoFactorTests(AccountsBase):
             self.assertEqual((s, r.getheader("Location")), (303, "/login"))
 
     def test_admin_reset(self):
-        _, bert, _ = self.enroll(cookie_value(self.redeemed, "wl_2fa"))
-        self.assertEqual(self.call(bert, "POST", "/api/users/%s/totp-reset" % self.bert_id)[0], 403)  # admins only
-        d = self.ok(self.admin, "POST", "/api/users/%s/totp-reset" % self.bert_id)
+        _, grace = self.enroll()
+        self.assertEqual(self.call(grace, "POST", "/api/users/%s/totp-reset" % self.grace_id)[0], 403)  # admins only
+        d = self.ok(self.admin, "POST", "/api/users/%s/totp-reset" % self.grace_id)
         self.assertFalse(d["user"]["has_totp"])
+        self.assertTrue(d["user"]["two_factor"])  # still on for her: she may enrol again
         self.assertNotIn("totp_secret", self.user_record())
-        self.assertEqual(self.call(bert, "GET", "/api/trips")[0], 401)  # signed out
-        body, _, _ = self.page(self.password_step())
-        self.assertIn(b"data-secret=", body)  # enrolls again
+        self.assertEqual(self.call(grace, "GET", "/api/trips")[0], 401)  # signed out
+        session = self.offered()  # the password alone, then the offer again
+        self.assertIn(b"data-secret=", self.offer_page(session)[0])
 
     def test_reset_by_hand_in_users_json(self):
-        self.enroll(cookie_value(self.redeemed, "wl_2fa"))
+        self.enroll()
         data = self.users_file()
         for u in data["users"]:
-            if u["id"] == self.bert_id:
+            if u["id"] == self.grace_id:
                 del u["totp_secret"], u["totp_last_step"]
         with open(os.path.join(self.dir, "users.json"), "w") as f:
             json.dump(data, f)
-        body, _, _ = self.page(self.password_step())
-        self.assertIn(b"data-secret=", body)
+        self.assertIn(b"data-secret=", self.offer_page(self.offered())[0])
+
+    def test_switched_off_while_the_code_page_is_open(self):
+        """An admin turns 2FA off between the password and the code: the
+        pending sign-in finishes on the password it already proved."""
+        self.enroll()
+        pending = self.password_step()
+        self.ok(self.admin, "PUT", "/api/admin/auth", {"two_factor": False})
+        s, _, r = self.srv.request("GET", "/login/2fa", headers={"Cookie": pending}, raw=True)
+        self.assertEqual((s, r.getheader("Location")), (303, "/"))
+        self.assertIsNotNone(cookie_value(r, "wl_session"))
+        self.assertIn("wl_2fa=;", " ".join(r.msg.get_all("Set-Cookie")))
 
     def test_break_glass_has_no_second_step(self):
         s, cookie, r = sign_in(self.srv, BREAK_GLASS)
@@ -693,12 +738,14 @@ class TwoFactorTests(AccountsBase):
         self.assertEqual(self.ok(cookie, "GET", "/api/me")["user"]["kind"], "breakglass")
 
     def test_wrong_password_never_reaches_the_code(self):
-        s, _, r = form_post(self.srv, "/login", {"username": "fictional-bert", "password": "wrong-fictional-pw"})
+        self.enroll()
+        s, _, r = form_post(self.srv, "/login", {"username": "fictional-grace", "password": "wrong-fictional-pw"})
         self.assertEqual(s, 200)
         self.assertIsNone(cookie_value(r, "wl_2fa"))
+        self.assertIsNone(cookie_value(r, "wl_session"))
 
     def user_record(self):
-        return next(u for u in self.users_file()["users"] if u["id"] == self.bert_id)
+        return next(u for u in self.users_file()["users"] if u["id"] == self.grace_id)
 
 
 class EmailFieldTests(AccountsBase):

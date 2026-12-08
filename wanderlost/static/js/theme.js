@@ -16,7 +16,7 @@ import { jobsPanel } from './jobs.js';
 import { adminPanelButton } from './admin.js';
 import { trashPanel } from './trash.js';
 import { backupPanel } from './transfer.js';
-import { accountPanel, adminPanel, breakGlassPanel } from './accounts.js';
+import { accountPanel, adminPanel, authSettingsPanel, breakGlassPanel } from './accounts.js';
 import { mobileMode, setMobileMode } from './layout.js';
 
 export const LIGHT_PALETTES = { light: 'Daylight', paper: 'Paper' };
@@ -257,12 +257,14 @@ export function openAppearance() {
   ], 'appearance');
 }
 
-/** Admin: the accounts list (when this sign-in mode has accounts), the
- *  admin panel button, and the shared password (when one is configured). */
+/** Admin: the accounts list and the Authentication settings (when this
+ *  sign-in mode has accounts), the admin panel button, and the shared
+ *  password (when one is configured). */
 function adminPane() {
   const bg = breakGlassPanel();
   return [
     state.me && state.me.accounts ? [el('h4', { class: 'form-heading' }, 'Accounts'), adminPanel()] : null,
+    state.me && state.me.accounts ? [el('h4', { class: 'form-heading' }, 'Authentication'), authSettingsPanel()] : null,
     el('h4', { class: 'form-heading' }, 'Admin panel'),
     adminPanelButton(),
     bg ? [el('h4', { class: 'form-heading' }, 'Shared password'), bg] : null,

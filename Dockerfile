@@ -18,6 +18,6 @@ VOLUME ["/data"]
 EXPOSE 8420
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-  CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/static/app.css' % os.environ.get('PORT', '8420'), timeout=4)"
+  CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/healthz' % os.environ.get('PORT', '8420'), timeout=4)"
 
 CMD ["python", "-m", "wanderlost"]

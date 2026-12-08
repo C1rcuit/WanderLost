@@ -65,7 +65,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__, archive, auth, flightlog, flights, fx, ics, immich, live, photos, places, scheduler, search, settings
-from . import adminlog, assets, imgmeta, locality, oidc, setupgate, sharelink, totp, trash
+from . import adminlog, assets, authsettings, imgmeta, locality, oidc, setupgate, sharelink, totp, trash
 from .store import (IDEAS, KIND_WORDS, MAX_SHIFT_DAYS, ConflictError, Store, StoreError, TRIP_LISTS, apply_fields, blank, find, files_in,
                     VERSIONED, new_id, now_iso, shift_trip_dates)
 
@@ -248,6 +248,7 @@ LINK_PAGE = PAGE_HEAD + """<body class="login-page"><div class="login-card">
 
 OIDC_BUTTON = """<a class="btn primary oidc-signin" href="/oidc/start">Sign in with Authelia</a>"""
 PASSWORD_DIVIDER = """<p class="small muted login-divider">Or, on the home network, sign in with a password:</p>"""
+PASSWORD_DIVIDER_ANYWHERE = """<p class="small muted login-divider">Or sign in with a password:</p>"""
 LOCAL_ONLY_NOTE = """<p class="small muted">Password sign-in is available only on the home network.</p>"""
 
 CODE_FIELD = """<label>Code <input type="text" name="code" autofocus required inputmode="numeric" pattern="[0-9 ]{6,7}"
@@ -256,12 +257,18 @@ CODE_FIELD = """<label>Code <input type="text" name="code" autofocus required in
 VERIFY_FIELDS = """<p class="small">Enter the 6-digit code from your authenticator app for <strong>%(username)s</strong>.</p>
 """ + CODE_FIELD
 
-ENROLL_FIELDS = """<p class="small">Two-step sign-in is required for <strong>%(username)s</strong>. Add this account to an
-authenticator app (Aegis, Google Authenticator, 1Password, ...), then enter the code it shows.</p>
+# The enrolment offer after a password sign-in (/two-step). The account is
+# already signed in: skipping changes nothing, and nothing is stored until a
+# code confirms the key.
+ENROLL_FIELDS = """<p class="small">An admin has turned on two-step sign-in for <strong>%(username)s</strong>. You are
+signed in. To finish setting it up, add this account to an authenticator app (Aegis, Google Authenticator,
+1Password, ...), then enter the code it shows. Until you do, your password alone signs you in.</p>
 <p class="small"><a href="%(uri)s">Open in an authenticator app</a> (on this device), or enter this key by hand:</p>
 <code class="code-box totp-secret" data-secret="%(secret)s">%(grouped)s</code>
-<p class="small muted">Time-based, 6 digits, every 30 seconds. The key is shown only during this sign-in.</p>
+<p class="small muted">Time-based, 6 digits, every 30 seconds. Nothing is saved until the code is confirmed.</p>
 """ + CODE_FIELD
+SKIP_LINK = """<p class="small"><a class="btn skip-2fa" href="/">Skip for now</a></p>
+<p class="small muted">You can set it up later under Settings &rarr; Account.</p>"""
 
 LOGIN_FIELDS = """<label>Username <input type="text" name="username" autofocus %(required)s autocomplete="username"
  autocapitalize="none" spellcheck="false" maxlength="64"></label>
@@ -292,6 +299,10 @@ GENERIC_OIDC_ERROR = "Sign-in with Authelia did not work. Please try again."
 LOCAL_ONLY_ERROR = "Password sign-in is available only on the home network. Use Sign in with Authelia."
 LOCAL_ONLY_SETUP_ERROR = "This page is available only on the home network."
 
+# The container healthcheck's URL (Dockerfile HEALTHCHECK): 200 "ok" to a
+# loopback TCP peer in every gate state; see Handler._dispatch.
+HEALTH_PATH = "/healthz"
+
 
 class App:
     """Holds the configuration, the store and the session table."""
@@ -309,8 +320,16 @@ class App:
                 self.setup.ensure_complete()  # existing installs gain the marker at start
         except StoreError:
             pass  # an unreadable users.json fails closed per request, as before
+        # Settings -> Admin -> Authentication (authsettings.py). An install
+        # that predates them derives them from its accounts here, once.
+        self.auth_settings = authsettings.AuthSettings(self.store.root, self.users, log=setupgate._log)
+        try:
+            self.auth_settings.ensure()
+        except (StoreError, OSError) as e:
+            setupgate._log("authentication settings not derived yet: %s" % e)
         self.sessions = auth.Sessions()
         self.pending_2fa = auth.PendingSignIns()
+        self.pending_enrol = auth.PendingEnrolments()
         self.throttle = auth.Throttle()
         self.oidc = oidc.Client(config.oidc)
         # A trip with no meta.json belongs to the first admin.
@@ -374,6 +393,18 @@ class App:
             return settings.break_glass_on(self.store._settings_raw() or {})
         except StoreError:
             return True
+
+    def two_factor_state(self, user):
+        """For an account's password sign-in: "required" (a code is asked
+        for: the master switch, the account's flag and a confirmed secret),
+        "enrol" (switched on for it but not set up yet: the password alone
+        signs in and enrolment is offered), or "off"."""
+        two_factor_on = self.auth_settings.get()["two_factor"]
+        if user and user.get("totp_secret") and self.auth_settings.legacy_codes:
+            return "required"  # the one-time migration could not be saved yet: the old rule holds
+        if not user or not user.get("totp_enabled") or not two_factor_on:
+            return "off"
+        return "required" if user.get("totp_secret") else "enrol"
 
     def password_ok(self, given):
         """The shared password, compared as SHA-256 digests (constant time,
@@ -681,6 +712,12 @@ class Handler(BaseHTTPRequestHandler):
         query = dict(urllib.parse.parse_qsl(url.query))
         self.principal = None
         try:
+            if path == HEALTH_PATH and method == "GET" and self.peer_is_loopback():
+                # The container healthcheck (Dockerfile). Answered before the
+                # setup gate, so a fresh install in setup mode reports healthy,
+                # but only to a loopback TCP peer (never decided from a
+                # header): everyone else falls through to the gate below.
+                return self.send_bytes(200, "text/plain; charset=utf-8", b"ok\n", {"Cache-Control": "no-store"})
             # Audit M2: no accounts means no sign-in at all (LOCKED, 503) or
             # first-admin setup for local requests only (SETUP).
             state, reason = self.app.gate_state()
@@ -715,6 +752,8 @@ class Handler(BaseHTTPRequestHandler):
                 if path.startswith("/api/") or path.startswith("/files/"):
                     return self.send_error_json(401, "sign in required")
                 return self.send_bytes(303, "text/plain", b"", {"Location": "/login"})
+            if path == "/two-step":
+                return self.two_step_page(method)
             if path in ("/", "/index.html"):
                 return self.index()
             if path.startswith("/files/") and method == "GET":
@@ -913,11 +952,25 @@ class Handler(BaseHTTPRequestHandler):
         proxy's header can only narrow it (locality.py)."""
         return self.app.config.locality.request_is_local(self.client_ip(), self.forwarded_for())
 
-    def password_allowed(self):
+    def peer_is_loopback(self):
+        """Is the TCP peer itself a loopback address? (Not the locality
+        policy, which a deployment may narrow away from loopback.)"""
+        addr = locality._address(self.client_ip())
+        return addr is not None and addr.is_loopback
+
+    def password_allowed(self, for_setup=False):
         """May this request use the password sign-in (and the pages that set
-        a password)? Always while OIDC is off (the app works as it did);
-        with OIDC on, only for local requests."""
-        return not self.app.oidc.enabled or self.is_local()
+        a password)? Always while OIDC is off (the app works as it did).
+        With OIDC on, only local requests, unless an admin has switched
+        "Require SSO outside local networks" off (authsettings.py). The
+        first-admin page (for_setup) ignores that switch: it stays
+        local-only whenever OIDC is on (and the setup gate keeps the whole
+        of setup mode local in any case)."""
+        if not self.app.oidc.enabled or self.is_local():
+            return True
+        if for_setup:
+            return False
+        return not self.app.auth_settings.get()["require_sso_remote"]
 
     def start_session(self, user_id, kind, method=None):
         """A fresh session (a new ID every sign-in: no fixation); any session
@@ -976,7 +1029,7 @@ class Handler(BaseHTTPRequestHandler):
             h.update(extra or {})
             return self.send_bytes(status, "text/html; charset=utf-8", body.encode("utf-8"), h)
         if oidc_on:
-            top += PASSWORD_DIVIDER
+            top += PASSWORD_DIVIDER if self.app.auth_settings.get()["require_sso_remote"] else PASSWORD_DIVIDER_ANYWHERE
         bg = self.app.break_glass_active()
         hint = ('<p class="small muted">Leave the username empty to sign in with the shared password.</p>'
                 if bg else "")
@@ -1049,17 +1102,7 @@ class Handler(BaseHTTPRequestHandler):
             self.record_login(username, how, "failure", reason="wrong username or password")
             return self.login_page(200, GENERIC_LOGIN_ERROR)
         if principal.kind == "user":
-            # An account's password is only the first step: then its code
-            # (or, the first time, enrolling an authenticator app). The
-            # throttle is NOT cleared here (security sweep F2, Dec 4):
-            # the code step shares these counters, so clearing on a
-            # correct password would hand a password holder unlimited
-            # code guesses, one fresh pending sign-in at a time.
-            # second_factor clears them when the code succeeds.
-            self.record_login(username, how, "pending",
-                              "required" if principal.user.get("totp_secret") else "enrollment required",
-                              "password accepted")
-            return self.begin_second_factor(principal.user)
+            return self.after_password(principal.user, keys, how)
         app.throttle.clear(keys)
         self.record_login("", how, "success", "not required")
         cookie, _ = self.start_session(None, principal.kind, "password")
@@ -1067,30 +1110,48 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- two-factor step (password sign-ins) -------------------------------------
 
-    def begin_second_factor(self, user):
-        """Password accepted: hand the browser a short-lived pending sign-in
-        (wl_2fa) and send it to the code page. No session yet."""
-        token = self.app.pending_2fa.create(user["id"], enroll=not user.get("totp_secret"))
+    def after_password(self, user, keys=None, how="password", extra_cookies=()):
+        """An account has just proved its password (sign-in, a redeemed setup
+        code, or the first-admin form). A code is asked for only when 2FA is
+        on for it AND it has a confirmed authenticator (App.two_factor_state);
+        otherwise the session starts now. An account that is switched on but
+        not enrolled is sent to the enrolment offer (/two-step), which it can
+        skip: it is never held at a code it cannot produce."""
+        app = self.app
+        state = app.two_factor_state(user)
+        if state == "required":
+            # The throttle is NOT cleared here (security sweep F2, Dec 4):
+            # the code step shares these counters, so clearing on a correct
+            # password would hand a password holder unlimited code guesses,
+            # one fresh pending sign-in at a time. second_factor clears them
+            # when the code succeeds.
+            self.record_login(user["username"], how, "pending", "required", "password accepted")
+            return self.begin_second_factor(user, extra_cookies)
+        if keys:
+            app.throttle.clear(keys)
+        self.record_login(user["username"], how, "success",
+                          "not enrolled (offered)" if state == "enrol" else "not required")
+        cookie, _ = self.start_session(user["id"], "user", "password")
+        self.send_bytes(303, "text/plain", b"", {"Location": "/two-step" if state == "enrol" else "/",
+                                                 "Set-Cookie": [cookie] + list(extra_cookies)})
+
+    def begin_second_factor(self, user, extra_cookies=()):
+        """Password accepted for an enrolled account: hand the browser a
+        short-lived pending sign-in (wl_2fa) and send it to the code page. No
+        session yet."""
+        token = self.app.pending_2fa.create(user["id"])
         self.send_bytes(303, "text/plain", b"", {
             "Location": "/login/2fa",
-            "Set-Cookie": self.short_cookie("wl_2fa", token, auth.PENDING_2FA_TTL, "Strict")})
+            "Set-Cookie": [self.short_cookie("wl_2fa", token, auth.PENDING_2FA_TTL, "Strict")] + list(extra_cookies)})
 
     def second_factor_page(self, status, pending, user, message="", extra=None):
-        esc = lambda v: html.escape(v, quote=True)  # noqa: E731
-        if pending["secret"] and not user.get("totp_secret"):
-            secret = pending["secret"]
-            fields = ENROLL_FIELDS % {"username": esc(user["username"]), "secret": esc(secret),
-                                      "grouped": esc(totp.group(secret)),
-                                      "uri": esc(totp.otpauth_uri(secret, user["username"]))}
-            title, button = "set up two-step sign-in", "Confirm and sign in"
-        else:
-            fields = VERIFY_FIELDS % {"username": esc(user["username"])}
-            title, button = "two-step sign-in", "Sign in"
+        fields = VERIFY_FIELDS % {"username": html.escape(user["username"], quote=True)}
         foot = '<p class="small muted"><a href="/login">Start again</a></p>'
-        self.form_page(status, title, "/login/2fa", fields, button, message, foot, extra=extra)
+        self.form_page(status, "two-step sign-in", "/login/2fa", fields, "Sign in", message, foot, extra=extra)
 
     def second_factor(self, method):
-        """GET/POST /login/2fa: the code (or the enrollment) after a password."""
+        """GET/POST /login/2fa: the code after a password, for an account
+        that must give one. Enrolment never happens here (see /two-step)."""
         app = self.app
         if not self.password_allowed():
             return self.local_only_refusal()
@@ -1103,39 +1164,83 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST":
                 self.close_connection = True
             return self.send_bytes(303, "text/plain", b"", {"Location": "/login", "Set-Cookie": clear})
+        keys = ["ip:" + self.source_ip(), "user:" + user["username"]]
+        if app.two_factor_state(user) != "required":
+            # 2FA was switched off for this account (or for everyone, or its
+            # authenticator was removed) after the password was accepted: the
+            # password is all that is asked of it now.
+            app.pending_2fa.drop(pending["key"])
+            if method == "POST":
+                self.drain_body()
+            return self.after_password(user, keys, extra_cookies=[clear])
         if method != "POST":
             return self.second_factor_page(200, pending, user)
         form = self.read_form()
         if not form["_form_ok"]:
             self.record_login(user["username"], "password", "failure", "not checked", "code form expired")
             return self.second_factor_page(400, pending, user, "The form had expired. Please try again.")
-        keys = ["ip:" + self.source_ip(), "user:" + user["username"]]
         wait = app.throttle.wait(keys)
         if wait:
             self.record_login(user["username"], "password", "failure", "not checked", "throttled (too many failures)")
             return self.second_factor_page(429, pending, user, "Too many failed attempts. Try again in %d seconds."
                                            % wait, {"Retry-After": str(wait)})
         code = form.get("code", "")[:16]
-        enrolling = bool(pending["secret"]) and not user.get("totp_secret")
-        if enrolling:
-            ok = app.users.enroll_totp(user["id"], pending["secret"], code)
-        else:
-            ok = app.users.accept_totp(user["id"], code)
-        if not ok:
+        if not app.users.accept_totp(user["id"], code):
             app.throttle.fail(keys)
-            self.record_login(user["username"], "password", "failure", "failed",
-                              "wrong or reused code" + (" (enrolling)" if enrolling else ""))
+            self.record_login(user["username"], "password", "failure", "failed", "wrong or reused code")
             if app.pending_2fa.failed(pending["key"]):
                 return self.login_page(200, "Too many wrong codes. Please sign in again.", {"Set-Cookie": clear})
             return self.second_factor_page(200, pending, user, "That code is not right (or was already used). "
                                                                "Wait for the next one and try again.")
         app.pending_2fa.drop(pending["key"])
         app.throttle.clear(keys)
-        if enrolling:
-            self.log_message("2fa enrolled for account %s", user["id"])
-        self.record_login(user["username"], "password", "success", "enrolled" if enrolling else "passed")
+        self.record_login(user["username"], "password", "success", "passed")
         cookie, _ = self.start_session(user["id"], "user", "password")
         self.send_bytes(303, "text/plain", b"", {"Location": "/", "Set-Cookie": [cookie, clear]})
+
+    # -- enrolment, once signed in ---------------------------------------------------
+
+    def two_step_page(self, method):
+        """GET/POST /two-step: the enrolment offer after a password sign-in
+        for an account that has 2FA switched on but no authenticator yet. A
+        new key is held in memory for this session (PendingEnrolments) and is
+        stored only when a code confirms it; "Skip for now" just goes to the
+        app. Anyone else is sent to the app."""
+        app = self.app
+        p = self.principal
+        if p.kind != "user" or not p.session or app.two_factor_state(p.user) != "enrol":
+            if method == "POST":
+                self.drain_body()
+            return self.send_bytes(303, "text/plain", b"", {"Location": "/"})
+        key = p.session["key"]
+        pending = app.pending_enrol.get(key, p.id)
+        if method != "POST":
+            pending = pending or app.pending_enrol.start(key, p.id)
+            return self.two_step_form(200, pending, p.user)
+        form = self.read_form()
+        if not pending:
+            return self.two_step_form(200, app.pending_enrol.start(key, p.id), p.user,
+                                      "That key had expired. Here is a new one: add it again, then enter its code.")
+        if not form["_form_ok"]:
+            return self.two_step_form(400, pending, p.user, "The form had expired. Please try again.")
+        if not app.users.enroll_totp(p.id, pending["secret"], form.get("code", "")[:16]):
+            if app.pending_enrol.failed(key):
+                return self.two_step_form(200, app.pending_enrol.start(key, p.id), p.user,
+                                          "Too many wrong codes. Here is a new key: add it again, then enter its code.")
+            return self.two_step_form(200, pending, p.user, "That code is not right. Check the key, wait for the "
+                                                            "next code and try again.")
+        app.pending_enrol.drop(key)
+        self.log_message("2fa enrolled for account %s", p.id)
+        self.audit("account-2fa-enrol", p.user["username"])
+        self.send_bytes(303, "text/plain", b"", {"Location": "/"})
+
+    def two_step_form(self, status, pending, user, message=""):
+        esc = lambda v: html.escape(v, quote=True)  # noqa: E731
+        secret = pending["secret"]
+        fields = ENROLL_FIELDS % {"username": esc(user["username"]), "secret": esc(secret),
+                                  "grouped": esc(totp.group(secret)),
+                                  "uri": esc(totp.otpauth_uri(secret, user["username"]))}
+        self.form_page(status, "set up two-step sign-in", "/two-step", fields, "Confirm", message, SKIP_LINK)
 
     # -- OpenID Connect (oidc.py) ------------------------------------------------------
 
@@ -1248,7 +1353,7 @@ class Handler(BaseHTTPRequestHandler):
         app = self.app
         if not app.users.is_empty():
             return self.send_error_json(404, "not found")
-        if not self.password_allowed():
+        if not self.password_allowed(for_setup=True):
             return self.local_only_refusal()
         p = self.require_user("/setup")
         if not p or not p.is_admin:
@@ -1276,12 +1381,17 @@ class Handler(BaseHTTPRequestHandler):
         self.audit("account-create", user["username"], {"is_admin": True, "first_admin": True}, principal=p)
         if p.session:
             app.sessions.revoke(key=p.session["key"])
-        return self.begin_second_factor(user)  # the new admin enrolls 2FA before the first session
+        # The new admin is signed in on its password alone: 2FA is off on a
+        # fresh install, and is never a condition of finishing setup (the
+        # setup-complete marker above is already written, so a forced
+        # authenticator step here would be a lockout if abandoned).
+        return self.after_password(user, how="first-admin setup")
 
     def redeem(self, method):
         """Redeem a setup code (new account or password reset): set the
-        password, burn the code, end the account's other sessions, then the
-        two-step code (enrolling one first if the account has none)."""
+        password, burn the code, end the account's other sessions, then sign
+        in as after any password (the code only for an enrolled account with
+        2FA on; after_password)."""
         app = self.app
         script = '<script src="/static/js/redeem.js" defer></script>'
         fields = REDEEM_FIELDS % {"min": auth.MIN_PASSWORD}
@@ -1315,7 +1425,7 @@ class Handler(BaseHTTPRequestHandler):
         app.sessions.revoke_user(user["id"])
         app.pending_2fa.drop_user(user["id"])
         self.audit("account-password-set", user["username"], {"via": "setup code"}, principal=Principal("user", user))
-        return self.begin_second_factor(user)  # then the code, or enrolling one
+        return self.after_password(user, how="setup code")
 
     # -- static + files -----------------------------------------------------
 
@@ -1600,6 +1710,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.jobs_api(method, parts[1:])
         if parts[0] == "admin":
             self.require_admin()  # sign-ins with IP addresses, the audit trail, server health
+            if parts[1:] == ["auth"]:
+                return self.auth_settings_api(method)
             return self.admin_api(method, parts[1:])
         if parts[0] == "trash":
             self.require_admin()  # app-wide: every account's deleted trips
@@ -2540,6 +2652,35 @@ class Handler(BaseHTTPRequestHandler):
             app.sessions.revoke_where(lambda sess: sess["kind"] == "breakglass")
         return result
 
+    def auth_settings_view(self):
+        app = self.app
+        out = app.auth_settings.get()
+        out["oidc"] = app.oidc.enabled
+        out["stored"] = app.auth_settings.stored()
+        out["unreadable"] = app.auth_settings.unreadable
+        out["accounts"] = [{"id": u["id"], "username": u["username"], "display_name": u["display_name"],
+                            "disabled": u["disabled"], "has_password": bool(u["pw_hash"]),
+                            "two_factor": bool(u.get("totp_enabled")), "enrolled": bool(u.get("totp_secret"))}
+                           for u in app.users.all()]
+        return out
+
+    def auth_settings_api(self, method):
+        """Settings -> Admin -> Authentication (authsettings.py). Admins only
+        (api() checked). GET: the two switches, whether OIDC is configured,
+        and each account's 2FA flag and enrolment. PUT {two_factor?,
+        require_sso_remote?}: applies at once. Per-account 2FA is PATCH
+        /api/users/<id> {two_factor}."""
+        if method == "GET":
+            return self.send_json(200, self.auth_settings_view())
+        if method != "PUT":
+            raise StoreError(405, "method not allowed")
+        data = self.read_json()
+        before = self.app.auth_settings.get()
+        after = self.app.auth_settings.update(data)
+        self.audit("settings-auth-change", "authentication",
+                   {k: after[k] for k in authsettings.KEYS if after[k] != before[k]} or None)
+        return self.send_json(200, self.auth_settings_view())
+
     def me_view(self):
         p = self.principal
         app = self.app
@@ -2550,6 +2691,12 @@ class Handler(BaseHTTPRequestHandler):
         out["sign_in_method"] = (p.session or {}).get("method")
         if p.kind == "user":
             out["user"]["has_totp"] = bool(p.user.get("totp_secret"))
+            # Two-step sign-in as it applies to this account now: "enabled"
+            # (the master switch and its own flag), "enrolled" (a confirmed
+            # authenticator), "required" (both: a code at password sign-in).
+            state = app.two_factor_state(p.user)
+            out["user"]["two_factor"] = {"enabled": state != "off", "enrolled": bool(p.user.get("totp_secret")),
+                                         "required": state == "required"}
             out["user"]["oidc_linked"] = bool(p.user.get("oidc_sub"))
             out["user"]["email"] = p.user.get("email") or ""
         out["oidc"] = app.oidc.enabled
@@ -2599,7 +2746,64 @@ class Handler(BaseHTTPRequestHandler):
             token, sess = app.sessions.create(p.id, "user", (p.session or {}).get("method"))
             self.principal = Principal("user", app.users.get(p.id), sess)
             return self.send_json(200, self.me_view(), {"Set-Cookie": self.session_cookie(token)})
+        if rest[:1] == ["two-factor"]:
+            return self.me_two_factor(method, rest[1:])
         raise StoreError(404, "not found")
+
+    def me_two_factor(self, method, rest):
+        """The account's own authenticator, while 2FA is on for it.
+        POST /api/me/two-factor/start {current?}: a new key, held in memory
+        for this session only (replacing an authenticator that is already
+        set up needs the current password). POST /api/me/two-factor/confirm
+        {code}: the key is stored once a code from the app matches it.
+        Abandoning between the two leaves the account as it was."""
+        p = self.principal
+        app = self.app
+        if rest not in (["start"], ["confirm"]):
+            raise StoreError(404, "not found")
+        if method != "POST":
+            raise StoreError(405, "method not allowed")
+        if p.kind != "user" or not p.session:
+            raise StoreError(400, "only an account signed in with a browser has an authenticator")
+        if app.two_factor_state(p.user) == "off":
+            raise StoreError(409, "two-step sign-in is not turned on for your account; an admin turns it on")
+        data = self.read_json()
+        if not isinstance(data, dict):
+            raise StoreError(400, "expected a JSON object")
+        key = p.session["key"]
+        if rest == ["start"]:
+            if set(data) - {"current"}:
+                raise StoreError(400, "send only current (your password, to replace an authenticator)")
+            if p.user.get("totp_secret") and p.user["pw_hash"]:
+                keys = ["user:" + p.user["username"]]
+                wait = app.throttle.wait(keys)
+                if wait:
+                    raise StoreError(429, "too many wrong passwords; try again in %d seconds" % wait)
+                current = data.get("current")
+                if not auth.verify_password(current if isinstance(current, str) else "", p.user["pw_hash"]):
+                    app.throttle.fail(keys)
+                    raise StoreError(403, "enter your current password to replace your authenticator")
+            pending = app.pending_enrol.start(key, p.id)
+            secret = pending["secret"]
+            return self.send_json(200, {"secret": secret, "grouped": totp.group(secret),
+                                        "uri": totp.otpauth_uri(secret, p.user["username"]),
+                                        "expires_in": auth.ENROL_TTL})
+        if set(data) - {"code"}:
+            raise StoreError(400, "send code")
+        pending = app.pending_enrol.get(key, p.id)
+        if not pending:
+            raise StoreError(409, "no authenticator set-up in progress (it may have expired): start again")
+        code = data.get("code") if isinstance(data.get("code"), str) else ""
+        if not app.users.enroll_totp(p.id, pending["secret"], code[:16]):
+            if app.pending_enrol.failed(key):
+                raise StoreError(400, "too many wrong codes: start again with a new key")
+            raise StoreError(400, "that code is not right; wait for the next one and try again")
+        app.pending_enrol.drop(key)
+        replaced = bool(p.user.get("totp_secret"))
+        self.log_message("2fa %s for account %s", "re-enrolled" if replaced else "enrolled", p.id)
+        self.audit("account-2fa-reenrol" if replaced else "account-2fa-enrol", p.user["username"])
+        self.principal = Principal("user", app.users.get(p.id), p.session)
+        return self.send_json(200, self.me_view())
 
     def users_api(self, method, rest):
         """Accounts. GET /api/users/directory (anyone signed in: the people a
@@ -2638,8 +2842,11 @@ class Handler(BaseHTTPRequestHandler):
             if method != "PATCH":
                 raise StoreError(405, "method not allowed")
             data = self.read_json()
-            if not isinstance(data, dict) or not data or set(data) - {"display_name", "is_admin", "disabled", "email"}:
-                raise StoreError(400, "send display_name, email, is_admin and/or disabled")
+            if not isinstance(data, dict) or not data or \
+                    set(data) - {"display_name", "is_admin", "disabled", "email", "two_factor"}:
+                raise StoreError(400, "send display_name, email, is_admin, disabled and/or two_factor")
+            if "two_factor" in data and not isinstance(data["two_factor"], bool):
+                raise StoreError(400, "two_factor must be true or false")
             if "email" in data and data["email"] is not None and not isinstance(data["email"], str):
                 raise StoreError(400, "email must be a string (empty to clear)")
             for k in ("is_admin", "disabled"):
@@ -2655,15 +2862,21 @@ class Handler(BaseHTTPRequestHandler):
                         u[k] = data[k]
                 if "email" in data:
                     app.users.set_email(u, users, data["email"])
+                if "two_factor" in data:
+                    auth.set_two_factor(u, data["two_factor"])  # off removes the authenticator too
                 if not any(x["is_admin"] and not x["disabled"] for x in users):
                     raise StoreError(409, "at least one admin account must stay enabled")
             user = app.users.update(uid, apply)
             if user["disabled"]:
                 app.sessions.revoke_user(uid)
                 app.pending_2fa.drop_user(uid)
+            if data.get("two_factor") is False:
+                app.pending_enrol.drop_user(uid)
             action = {True: "account-disable", False: "account-enable"}.get(data.get("disabled"), "account-update")
-            self.audit(action, user["username"], {k: data[k] for k in ("display_name", "email", "is_admin", "disabled")
-                                                  if k in data})
+            if set(data) == {"two_factor"}:
+                action = "account-2fa-on" if data["two_factor"] else "account-2fa-off"
+            self.audit(action, user["username"], {k: data[k] for k in ("display_name", "email", "is_admin", "disabled",
+                                                                      "two_factor") if k in data})
             return self.send_json(200, {"user": auth.public_user(user)})
         if rest[1:] == ["totp-reset"]:
             # Recovery: the account's authenticator is lost. Its 2FA is removed
@@ -2674,6 +2887,7 @@ class Handler(BaseHTTPRequestHandler):
             user = app.users.clear_totp(uid)
             app.sessions.revoke_user(uid)
             app.pending_2fa.drop_user(uid)
+            app.pending_enrol.drop_user(uid)
             self.log_message("2fa reset for account %s by %s", uid, self.principal.id)
             self.audit("account-2fa-reset", user["username"])
             return self.send_json(200, {"user": auth.public_user(user)})

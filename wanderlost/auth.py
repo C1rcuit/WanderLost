@@ -11,7 +11,8 @@ Users live in DATA_DIR/users.json (mode 600, written atomically):
          "pw_hash": "scrypt$131072$8$1$<salt b64>$<hash b64>",   # "" until set
          "is_admin": true, "disabled": false, "created_at": "2026-12-03T10:00:00+00:00",
          "email": "ada@example.org",                              # optional; links an OIDC sign-in
-         "totp_secret": "<base32>", "totp_last_step": 59000000,   # once 2FA is enrolled
+         "totp_enabled": true,                                    # an admin switched 2FA on for it
+         "totp_secret": "<base32>", "totp_last_step": 59000000,   # once 2FA is enrolled (confirmed)
          "oidc_issuer": "https://auth.example.org", "oidc_sub": "<sub>"}  # once linked
       ],
       "setup_tokens": [
@@ -31,10 +32,16 @@ the SHA-256 of the cookie value, with a per-session CSRF token.
 
 Two-factor (password sign-ins only): a TOTP secret per account (totp.py).
 It is a shared secret, so users.json holds it as it holds anything else
-sensitive: plaintext, protected by the file's mode 600. An admin removes it
-with POST /api/users/<id>/totp-reset, or by deleting "totp_secret" and
-"totp_last_step" from the account in users.json; the account then enrolls
-again at its next password sign-in.
+sensitive: plaintext, protected by the file's mode 600. A secret is written
+only once a code from the authenticator app confirms it (enroll_totp), so an
+abandoned enrolment leaves no trace on disk. Whether a code is asked for is
+decided by the server from three things: the app-wide switch in
+authsettings.py, the account's "totp_enabled" flag (set by an admin) and a
+confirmed "totp_secret". Only all three together require a code; an account
+that is enabled but not yet enrolled signs in with its password and is
+offered enrolment, never blocked. An admin removes the secret with POST
+/api/users/<id>/totp-reset (the account may enrol again), or switches 2FA
+off for the account (flag and secret both go: set_two_factor).
 
 OpenID Connect (oidc.py): an account is linked to a provider identity by
 "oidc_issuer" + "oidc_sub". See UserStore.oidc_account() for linking and
@@ -103,6 +110,8 @@ MAX_EMAIL = 254
 PENDING_2FA_TTL = 300      # seconds between the password and the code
 PENDING_2FA_TRIES = 5      # wrong codes before the password must be entered again
 PENDING_2FA_MAX = 2000
+ENROL_TTL = 600            # seconds to scan a new key and confirm it with a code
+ENROL_TRIES = 5            # wrong confirmation codes before a new key must be started
 
 # Trip roles, weakest first. "admin" is not a trip role: admins pass every
 # check, and the server reports their access as "admin".
@@ -193,7 +202,7 @@ def public_user(u):
             "is_admin": bool(u.get("is_admin")), "disabled": bool(u.get("disabled")),
             "created_at": u.get("created_at", ""), "has_password": bool(u.get("pw_hash")),
             "email": u.get("email") or "", "has_totp": bool(u.get("totp_secret")),
-            "oidc_linked": bool(u.get("oidc_sub"))}
+            "two_factor": bool(u.get("totp_enabled")), "oidc_linked": bool(u.get("oidc_sub"))}
 
 
 def check_email(value):
@@ -271,6 +280,8 @@ class UserStore:
                 out.pop("totp_last_step", None)
             elif not isinstance(u.get("totp_last_step"), int):
                 out["totp_last_step"] = -1
+            if u.get("totp_enabled") is not True:
+                out.pop("totp_enabled", None)
             if not (isinstance(u.get("oidc_sub"), str) and u["oidc_sub"] and isinstance(u.get("oidc_issuer"), str)):
                 out.pop("oidc_sub", None)
                 out.pop("oidc_issuer", None)
@@ -429,10 +440,31 @@ class UserStore:
             return True
 
     def clear_totp(self, uid):
+        """Remove the account's authenticator (its "enabled" flag stays: the
+        account may enrol again)."""
         def apply(u, _):
             u.pop("totp_secret", None)
             u.pop("totp_last_step", None)
         return self.update(uid, apply)
+
+    def set_two_factor(self, uid, enabled):
+        return self.update(uid, lambda u, _: set_two_factor(u, enabled))
+
+    def enable_two_factor_where_enrolled(self):
+        """The one-time migration (authsettings.py): every account with a
+        confirmed secret gets the per-account flag, in one write. Returns the
+        ids flagged."""
+        with self.lock:
+            data = self._read()
+            users = [dict(u) for u in data["users"]]
+            ids = []
+            for u in users:
+                if u.get("totp_secret"):
+                    u["totp_enabled"] = True
+                    ids.append(u["id"])
+            if ids:
+                self._save(dict(data, users=users))
+            return ids
 
     # -- OpenID Connect --------------------------------------------------------------
 
@@ -551,6 +583,18 @@ class UserStore:
             return dict(user)
 
 
+def set_two_factor(u, enabled):
+    """An admin's per-account 2FA switch, applied to a user record (inside
+    UserStore.update). On: the flag only (the account then enrols itself).
+    Off: the flag AND any authenticator are removed, so 2FA is never left
+    half on."""
+    if enabled:
+        u["totp_enabled"] = True
+    else:
+        for k in ("totp_enabled", "totp_secret", "totp_last_step"):
+            u.pop(k, None)
+
+
 def check_display_name(value, fallback=""):
     if value is None or value == "":
         value = fallback
@@ -624,16 +668,17 @@ class Sessions:
 
 class PendingSignIns:
     """Password accepted, code not yet: in memory, keyed by the SHA-256 of
-    the wl_2fa cookie. {"user_id", "created", "tries", "secret"}: "secret"
-    is the not-yet-confirmed enrollment secret (None when the account
-    already has 2FA). Short-lived (PENDING_2FA_TTL) and dropped after
-    PENDING_2FA_TRIES wrong codes, so the password must be given again."""
+    the wl_2fa cookie. {"user_id", "created", "tries"}. Only for an account
+    that must give a code (2FA on and enrolled): enrolment never happens
+    here, it happens after a session exists (PendingEnrolments). Short-lived
+    (PENDING_2FA_TTL) and dropped after PENDING_2FA_TRIES wrong codes, so
+    the password must be given again."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.table = {}
 
-    def create(self, user_id, enroll):
+    def create(self, user_id):
         token = secrets.token_urlsafe(32)
         now = time.time()
         with self.lock:
@@ -641,8 +686,7 @@ class PendingSignIns:
                 del self.table[k]
             while len(self.table) >= PENDING_2FA_MAX:
                 del self.table[min(self.table, key=lambda k: self.table[k]["created"])]
-            self.table[token_digest(token)] = {"user_id": user_id, "created": now, "tries": 0,
-                                               "secret": totp.new_secret() if enroll else None}
+            self.table[token_digest(token)] = {"user_id": user_id, "created": now, "tries": 0}
         return token
 
     def get(self, token):
@@ -671,6 +715,63 @@ class PendingSignIns:
     def drop(self, key):
         with self.lock:
             self.table.pop(key, None)
+
+    def drop_user(self, uid):
+        with self.lock:
+            for k in [k for k, p in self.table.items() if p["user_id"] == uid]:
+                del self.table[k]
+
+
+class PendingEnrolments:
+    """A signed-in account setting up (or replacing) its authenticator: the
+    new, not-yet-confirmed secret, in memory only, keyed by the session (the
+    SHA-256 key Sessions uses). {"user_id", "secret", "created", "tries"}.
+    Nothing reaches users.json until UserStore.enroll_totp() accepts a code,
+    so walking away (Skip, Back, closing the tab) leaves the account exactly
+    as it was. One per session; starting again replaces it."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.table = {}
+
+    def _prune(self, now):
+        for k in [k for k, p in self.table.items() if now - p["created"] > ENROL_TTL]:
+            del self.table[k]
+        while len(self.table) >= PENDING_2FA_MAX:
+            del self.table[min(self.table, key=lambda k: self.table[k]["created"])]
+
+    def start(self, session_key, user_id):
+        now = time.time()
+        rec = {"user_id": user_id, "secret": totp.new_secret(), "created": now, "tries": 0}
+        with self.lock:
+            self._prune(now)
+            self.table[session_key] = rec
+        return dict(rec)
+
+    def get(self, session_key, user_id):
+        """The live pending enrolment for this session and account, or None."""
+        with self.lock:
+            p = self.table.get(session_key)
+            if p and (time.time() - p["created"] > ENROL_TTL or p["user_id"] != user_id):
+                del self.table[session_key]
+                p = None
+            return dict(p) if p else None
+
+    def failed(self, session_key):
+        """Count a wrong code; True when this key is now used up."""
+        with self.lock:
+            p = self.table.get(session_key)
+            if not p:
+                return True
+            p["tries"] += 1
+            if p["tries"] >= ENROL_TRIES:
+                del self.table[session_key]
+                return True
+            return False
+
+    def drop(self, session_key):
+        with self.lock:
+            self.table.pop(session_key, None)
 
     def drop_user(self, uid):
         with self.lock:

@@ -28,6 +28,7 @@ current behaviour is documented.
   - [Accounts](#accounts)
   - [Passwords, throttling and sessions](#passwords-throttling-and-sessions)
   - [Two-step codes (TOTP)](#two-step-codes-totp)
+  - [Authentication settings](#authentication-settings)
   - [Sign in with OpenID Connect](#sign-in-with-openid-connect)
   - [Password sign-in only on the local network](#password-sign-in-only-on-the-local-network)
   - [Roles and trip sharing](#roles-and-trip-sharing)
@@ -402,8 +403,10 @@ The step-by-step version is in the README's [First-run setup](README.md#first-ru
 data folder. The app is then in *setup mode*: only requests from `WANDERLOST_LOCAL_NETWORKS`
 (loopback by default; add your LAN, or the Docker bridge, to set up from another machine) are
 served, as the admin-equivalent "open" user, and others get a 403 page. A notice links to
-`/setup`, a one-time form that creates the first **admin** account, then has it set up its
-[two-step code](#two-step-codes-totp) and signs it in. With `WANDERLOST_PASSWORD` set, sign in
+`/setup`, a one-time form that creates the first **admin** account and signs it in on its
+password alone: there is no authenticator step in setup (two-step sign-in is off on a fresh
+install and is turned on later, if wanted, under [Authentication settings](#authentication-settings)).
+With `WANDERLOST_PASSWORD` set, sign in
 with that password first (leave the username empty). Creating that admin writes
 `DATA_DIR/setup-complete.json` (a timestamp and format version, mode 600, no secrets) and ends
 setup mode for good: `/setup` is gone, and `WANDERLOST_INITIAL_SETUP` no longer has any effect,
@@ -435,8 +438,8 @@ Either:
 There is no sign-up page. An admin creates each account under *Settings → Admin → Accounts*
 (username, display name, e-mail, admin or not). The app answers with a **one-time setup code**
 and a link, `https://<host>/redeem#<code>`: give it to the person by any channel you trust (the
-app sends no email). They open it, choose their own password (at least 10 characters), set up a
-two-step code, and are signed in. A code works once, for 48 hours, and only its SHA-256 digest is
+app sends no email). They open it, choose their own password (at least 10 characters), and are signed in (with a
+two-step code only if their account already has one set up and switched on). A code works once, for 48 hours, and only its SHA-256 digest is
 stored. *Reset code* issues a new one for a forgotten password; redeeming it ends that account's
 other sign-ins. Admins can also rename, disable (signed out at once) and re-enable accounts, set
 e-mails (used for OpenID Connect linking), and make or remove admins; at least one admin always
@@ -450,8 +453,9 @@ Passwords are hashed with scrypt (N=2^17, r=8, p=1, a random salt each; the para
 with the hash and weaker hashes are upgraded at the next sign-in). Sign-in failures all show the
 same message, an unknown username costs the same work as a real one, and repeated failures are
 slowed down: after 5 for one username (20 for one address) each further failure doubles a
-lockout, up to 15 minutes. A right password does not clear the counters; only a right second
-step does, so a password holder cannot get unlimited code guesses. Sessions live in memory:
+lockout, up to 15 minutes. For an account that must give a code, a right password does not
+clear the counters; only a right code does, so a password holder cannot get unlimited code
+guesses. Sessions live in memory:
 they end after 14 days unused, 60 days after sign-in, at sign-out, at a password change, or when
 the server restarts.
 
@@ -461,22 +465,74 @@ cookie (double submit), so a cross-site post fails. API writes need the `X-Wande
 
 ### Two-step codes (TOTP)
 
-Every password sign-in to an account takes two steps: the password, then a 6-digit code from an
-authenticator app (RFC 6238: SHA-1, 30 seconds; Aegis, Google Authenticator, 1Password and the
-like). A right password answers 303 to `/login/2fa` with a short-lived `wl_2fa` cookie, not a
-session. An account without a code is asked to set one up there, before it gets a session: the
-page shows the key (and an `otpauth://` link that opens an authenticator app on the same device),
-and the first right code saves it. A code is accepted for its own 30 seconds and one step either
-side, and only once: each account remembers the last step it used, so a code cannot be replayed,
-and five wrong codes mean entering the password again. The shared password and OpenID Connect
-sign-ins have no second step here (the provider does its own). The key is a shared secret,
-stored in `users.json` (mode 600) as `totp_secret` with `totp_last_step`.
+Two-step sign-in is **optional**, set by an admin (see [Authentication
+settings](#authentication-settings)), and applies to password sign-ins to an account only. The
+code is a 6-digit one from an authenticator app (RFC 6238: SHA-1, 30 seconds; Aegis, Google
+Authenticator, 1Password and the like).
+
+**When is a code asked for?** Only when all three hold: the master *Two-step sign-in* switch is
+on, it is switched on for that account, and the account has a **confirmed** authenticator. Then
+a right password answers 303 to `/login/2fa` with a short-lived `wl_2fa` cookie, not a session,
+and the session starts when the code is right. In every other case the password alone signs in:
+
+- master switch off: nobody is asked (enrolments are kept, and apply again when it is turned on);
+- switched on for the account but no authenticator yet: the password signs in, and the browser
+  is sent to `/two-step`, which offers the set-up with a **Skip for now** link. The account is
+  never held at a code it cannot produce.
+
+**Setting one up.** Enrolment happens only once signed in: on the `/two-step` offer after a
+password sign-in, or under *Settings → Account* (*Set up authenticator*; `POST
+/api/me/two-factor/start`, then `POST /api/me/two-factor/confirm` with a code). The new key is
+held in server memory for that session (10 minutes, 5 wrong codes) and is written to
+`users.json` only when a right code confirms it, so walking away at any point (Skip, Back,
+closing the tab) leaves the account exactly as it was: no half-enrolled record. *Replace
+authenticator* works the same way and needs the current password first; the old authenticator
+keeps working until the new one is confirmed.
+
+A code is accepted for its own 30 seconds and one step either side, and only once: each account
+remembers the last step it used, so a code cannot be replayed, and five wrong codes mean entering
+the password again. The shared password and OpenID Connect sign-ins have no second step here (the
+provider does its own). The key is a shared secret, stored in `users.json` (mode 600) as
+`totp_secret` with `totp_last_step`; the per-account switch is `"totp_enabled": true`.
 
 *Lost the authenticator?* An admin presses *Reset 2FA* on the account (`POST
-/api/users/<id>/totp-reset`): the key is removed, the account is signed out everywhere, and its
-next password sign-in sets up a new one. Without a working admin sign-in, delete the account's
-`"totp_secret"` and `"totp_last_step"` lines from `DATA_DIR/users.json` (keep the file valid JSON
-and mode 600; no restart is needed, the server rereads the file).
+/api/users/<id>/totp-reset`): the key is removed and the account is signed out everywhere; it
+signs in with its password and is offered the set-up again. Switching two-step sign-in **off**
+for the account (`PATCH /api/users/<id>` `{"two_factor": false}`) removes the key and the switch
+together. Without a working admin sign-in, delete the account's `"totp_secret"` and
+`"totp_last_step"` lines from `DATA_DIR/users.json` (keep the file valid JSON and mode 600; no
+restart is needed, the server rereads the file).
+
+### Authentication settings
+
+*Settings → Admin → Authentication* (admins only: `GET` / `PUT /api/admin/auth`; anyone else gets
+403, a signed-out request 401). Changes apply at once, with no restart. Stored in
+`DATA_DIR/auth-settings.json` (mode 600, written atomically; see `authsettings.py`):
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `two_factor` (*Two-step sign-in*) | **off** | Off: no account is asked for a code, anywhere (setup included). On: per account, below. |
+| per account (`PATCH /api/users/<id>` `{"two_factor"}`) | off | Shown while the master switch is on. On + authenticator set up: a code at password sign-in. On + not set up: password alone, set-up offered. Off: the key is removed too. |
+| `require_sso_remote` (*Require SSO outside local networks*) | **on** | On: while OIDC is configured, password sign-in works only from local networks ([below](#password-sign-in-only-on-the-local-network)). Off: password sign-in works from any network, still subject to the account's two-step state. |
+
+`require_sso_remote` governs the sign-in routes (`/login`, `/login/2fa`, `/redeem`) only. It never
+opens first-admin setup to the internet: `/setup` stays local-only whatever it says (and setup
+mode serves only local requests in any case). Without OIDC configured there is no SSO to require,
+and password sign-in works from any network, as before. No environment variable sets these;
+the defaults above are the starting point of a fresh install.
+
+**Migration of an existing install.** The first time the new code finds accounts but no
+`auth-settings.json`, it derives the settings from what is there, once, so the posture is
+unchanged: every account with a confirmed `totp_secret` gets `"totp_enabled": true`; the master
+switch starts **on** if there is at least one such account (else off); *Require SSO outside
+local networks* starts **on**. (`users.json` is written first, then the settings file; if the
+process stops in between, the next start reaches the same answer; if neither can be written,
+the old rule holds, every enrolled account still gives its code, and it is retried.) A fresh install (no accounts)
+writes nothing until the first admin exists and then stores the defaults. From then on the file
+is authoritative and is never derived again over an admin's changes. A settings file that
+cannot be read is never overwritten: the app logs it and runs strict (both switches on, which
+asks a code only of accounts that are switched on and already enrolled), and refuses changes
+until the file is fixed or removed on the host.
 
 ### Sign in with OpenID Connect
 
@@ -528,8 +584,11 @@ after `preferred_username`. No account is created before the first admin exists.
 
 ### Password sign-in only on the local network
 
-While OIDC is on, the password form (with the shared password, `/redeem` and `/setup`) is shown
-and accepted only for requests whose TCP peer is local. By default that is loopback only; list
+While OIDC is on and *Require SSO outside local networks* is on (the default; see
+[Authentication settings](#authentication-settings)), the password form (with the shared
+password, `/redeem` and `/setup`) is shown and accepted only for requests whose TCP peer is
+local. Switching it off lets the password form work from any network; `/setup` stays local-only
+regardless. By default that is loopback only; list
 your own networks in `WANDERLOST_LOCAL_NETWORKS`, and any addresses inside them that relay
 outside traffic (a tunnel endpoint, say) in `WANDERLOST_NONLOCAL_NETWORKS`, which always wins.
 Other requests get the OIDC button alone, and a password post from them is refused with 403. The
@@ -562,7 +621,7 @@ trip or changes who has access. Someone a trip is shared with can *Leave trip*, 
 only their own access. Everyone sees just their own trips and those shared with them, also in
 search and on the Flights tab. **Admins** see and can do everything (their access shows as
 *admin*, not as owner), and only admins change app-wide things: Settings (theme, categories,
-jobs, the shared-password switch), accounts, the full backup, the trash, the admin panel and the
+jobs, the shared-password switch, the authentication settings), accounts, the full backup, the trash, the admin panel and the
 Immich library. Trips from before accounts belong to the first admin.
 
 ### Break-glass shared password
@@ -964,8 +1023,11 @@ The README's [deployment guide](README.md#deployment) covers the steps. The deta
   (`chmod 600`) if it exists.
 - **Docker image.** `python:3.12-slim`, the `wanderlost/` package only, running as a system user
   (UID 10001) unless compose overrides it (`user:` in `docker-compose.yml`, default `1000:1000`
-  so files in `./data` stay editable on the host). A health check fetches `/static/app.css`
-  every 30 s. The compose file restarts the container (`restart: unless-stopped`), so it needs no
+  so files in `./data` stay editable on the host). A health check fetches `/healthz` from
+  inside the container every 30 s: it answers `ok` to a loopback peer in every state, including
+  first-run setup mode (where the gate refuses everything else that is not local, and a
+  compose `WANDERLOST_LOCAL_NETWORKS` list replaces loopback); any other peer gets the gate's
+  usual answer. The compose file restarts the container (`restart: unless-stopped`), so it needs no
   systemd unit. If job times still look like UTC after setting `TZ`, the image has no zone data:
   mount the host's instead (`/etc/localtime:/etc/localtime:ro` under `volumes`).
 - **Reverse proxy.** Terminate TLS in front of Wanderlost. Send `X-Forwarded-Proto` (or set
@@ -1000,6 +1062,7 @@ DATA_DIR/
   flights/               tracked flights, one <id>.json each, plus _usage.json (the lookup counters)
   .trash/                deleted trips, erased after 30 days (see Trash); each holds .trashinfo.json
   users.json             accounts: usernames, scrypt password hashes, TOTP keys, setup-code digests (mode 600)
+  auth-settings.json     Settings -> Admin -> Authentication: the 2FA and SSO switches (mode 600)
   setup-complete.json    first-admin setup was done: {"format", "version", "completed_at"} (mode 600, no secrets)
   initial-setup.arm      only while setup is deliberately re-armed on the host; deleted by the app
   fx-rates.json          the last exchange-rate table fetched from the ECB (safe to delete)
@@ -1064,7 +1127,7 @@ both are present) may be edited by hand or through `PATCH /api/jobs/<name>`. `la
 ### Accounts, access and activity files
 
 `users.json` holds `{"users": [{"id", "username", "display_name", "email", "pw_hash", "is_admin",
-"disabled", "created_at", "totp_secret", "totp_last_step", "oidc_issuer", "oidc_sub"}],
+"disabled", "created_at", "totp_enabled", "totp_secret", "totp_last_step", "oidc_issuer", "oidc_sub"}],
 "setup_tokens": [{"hash", "user_id", "purpose", "created_at", "expires_at"}]}` (optional keys
 appear once used). `pw_hash` is `scrypt$N$r$p$<salt>$<hash>` (empty until the person sets a
 password) and a token's `hash` is the SHA-256 of the code. The server rereads the file when it
@@ -1388,8 +1451,10 @@ field saves carry the record's new `"version"`), and trusts the log over the cop
 | `PATCH /api/me` · `POST /api/me/password` | `{"display_name"}` · `{"current", "new"}` | Change your display name, or your password (every session of the account ends; the answer sets a new cookie and `csrf`) |
 | `GET /api/users/directory` | | Enabled accounts `{"users": [{"id", "username", "display_name"}]}`, to share with |
 | `GET / POST /api/users` | `{"username", "display_name"?, "email"?, "is_admin"?}` | Admins: list accounts (never the hashes); create one. 201 with `{"user", "token", "expires_at"}`: the one-time setup code, shown only here. 409 before the first admin exists |
-| `PATCH /api/users/<id>` · `POST /api/users/<id>/reset` | `{"display_name"?, "email"?, "is_admin"?, "disabled"?}` · none | Admins: change an account (disabling ends its sessions; 409 for the last enabled admin; an e-mail must be unique, `""` clears it); issue a new one-time code |
-| `POST /api/users/<id>/totp-reset` · `POST /api/users/<id>/oidc-unlink` | none | Admins: remove the account's two-step key (it is signed out and sets up a new one at its next password sign-in); remove its OIDC link |
+| `PATCH /api/users/<id>` · `POST /api/users/<id>/reset` | `{"display_name"?, "email"?, "is_admin"?, "disabled"?, "two_factor"?}` · none | Admins: change an account (disabling ends its sessions; 409 for the last enabled admin; an e-mail must be unique, `""` clears it; `two_factor: false` also removes its key); issue a new one-time code |
+| `POST /api/users/<id>/totp-reset` · `POST /api/users/<id>/oidc-unlink` | none | Admins: remove the account's two-step key (it is signed out, signs in with its password and may set up a new one); remove its OIDC link |
+| `GET, PUT /api/admin/auth` | `{"two_factor"?, "require_sso_remote"?}` | Admins: the [Authentication settings](#authentication-settings), with each account's switch and enrolment (never a key); a change applies at once (409 before the first admin exists) |
+| `POST /api/me/two-factor/start` · `POST /api/me/two-factor/confirm` | `{"current"?}` · `{"code"}` | Your own authenticator, while two-step sign-in is on for you (else 409): a new key held for this session only (replacing a working one needs `current`, your password), then stored when a code confirms it |
 | `GET /api/config` | | Client configuration: version, upload limits and types, photo and place sources, basemaps, whether Immich is configured |
 
 **Trips, sharing and collaboration**
@@ -1484,8 +1549,10 @@ field saves carry the record's new `"version"`), and trusts the log over the cop
 
 | Method & path | Body | Does |
 |---|---|---|
-| `GET, POST /login` · `POST /logout` · `GET, POST /setup` · `GET, POST /redeem` | form fields | The sign-in, sign-out (form field `csrf`), first-admin and setup-code pages. Their forms echo a `form_token` from a `SameSite=Strict` cookie. A right account password answers 303 to `/login/2fa` with a short-lived `wl_2fa` cookie, not a session |
-| `GET, POST /login/2fa` | `code` | The two-step code (or setting one up); the session starts here |
+| `GET, POST /login` · `POST /logout` · `GET, POST /setup` · `GET, POST /redeem` | form fields | The sign-in, sign-out (form field `csrf`), first-admin and setup-code pages. Their forms echo a `form_token` from a `SameSite=Strict` cookie. A right password answers 303 to `/` with a session; for an account that must give a code, to `/login/2fa` with a short-lived `wl_2fa` cookie instead; for one switched on but not set up, to `/two-step` with a session |
+| `GET, POST /login/2fa` | `code` | The two-step code for an enrolled account; the session starts here |
+| `GET, POST /two-step` | `code` | Signed in: the offer to set up an authenticator, with *Skip for now*; nothing is stored until the code confirms the key |
+| `GET /healthz` | | `ok`, for the container health check: loopback peers only, in every gate state |
 | `GET /oidc/start` · `GET /oidc/callback` | | Sign in with OpenID Connect (only while it is configured; else 404) |
 | `GET /` | | The app page, sent in the saved theme (`private, no-cache`) |
 | `GET /static/…` · `GET /static/v/<digest>/…` | | Static files, open without sign-in (they hold no data). See [Loading and caching](#loading-and-caching) |
@@ -1509,6 +1576,7 @@ files and a no-build ES-module front end. There is no database: the data directo
 | `totp.py` | Time-based one-time passwords (RFC 6238 over RFC 4226). |
 | `oidc.py` | OpenID Connect sign-in (authorization code flow with PKCE) against one provider, with its own RS256/384/512 verification. |
 | `setupgate.py` | The first-admin setup state and the fail-closed rule. |
+| `authsettings.py` | Settings → Admin → Authentication: the 2FA and SSO switches, and their one-time migration. |
 | `locality.py` | Is a request local? Local and non-local networks, trusted proxies and the client address. |
 | `sharelink.py` | View-only share links: tokens, resolution, the whitelisted view and the share page. |
 | `imgmeta.py` | Metadata stripping for photos served through a share link. |
@@ -1612,7 +1680,7 @@ check that every JavaScript module links; without it those cases are skipped.
 |---|---|
 | `test_app.py` | Startup on an empty directory; create, edit, delete and reorder for every item type; uploads; the restart round trip; hand-edited and older-format files. |
 | `test_settings.py` | `/api/settings` (round trip, validation, persistence), the theme written into the page, the basemap configuration, the single access check and the API token. |
-| `test_signin.py`, `test_accounts.py`, `test_totp_locality.py`, `test_setup_gate.py` | Sign-in, sessions, the throttle, accounts and roles, TOTP, OIDC, locality and trusted proxies, first-run setup and the fail-closed gate. |
+| `test_signin.py`, `test_accounts.py`, `test_totp_locality.py`, `test_setup_gate.py`, `test_two_factor.py` | Sign-in, sessions, the throttle, accounts and roles, TOTP, OIDC, locality and trusted proxies, first-run setup and the fail-closed gate, the Authentication settings (defaults, switches, migration, the lockout regression) and the health check. |
 | `test_hardening.py` | Deployment hardening: trusted-proxy client address, socket timeout, connection cap, listen backlog. |
 | `test_sharelink.py`, `test_imgmeta.py` | Share links (what is shown and never shown, expiry, revoke, redaction, headers) and metadata stripping. |
 | `test_live.py`, `test_conflicts.py` | Presence and live updates; record versions, merges and 409 clashes. |

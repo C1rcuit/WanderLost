@@ -368,8 +368,9 @@ class SessionTests(AccountsBase):
         data = urllib.parse.urlencode({"username": "fictional-ada", "password": PW, "form_token": token}).encode()
         s, _, r = self.srv.request("POST", "/login", data, {"Content-Type": "application/x-www-form-urlencoded",
                                    "Cookie": cookie_value(r0, "wl_form"), "X-Forwarded-Proto": "https"}, raw=True)
-        self.assertEqual((s, r.getheader("Location")), (303, "/login/2fa"))
-        self.assertIn("; Secure", r.getheader("Set-Cookie"))  # the pending two-step cookie
+        self.assertEqual((s, r.getheader("Location")), (303, "/"))  # 2FA off: signed in on the password
+        self.assertIn("; Secure", r.getheader("Set-Cookie"))  # the session cookie
+        # (The pending two-step cookie's Secure flag: test_two_factor.py.)
 
     def test_secure_cookie_setting(self):
         self.srv.stop()

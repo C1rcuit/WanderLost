@@ -67,10 +67,12 @@ no ads, no recommendations and no "explore" feed.
 ### User management and sharing
 
 - **Accounts.** Sign-in turns on with the first admin account. An admin creates each account and
-  hands over a one-time setup link (there is no public sign-up), and every password sign-in has
-  a second step with an authenticator app (TOTP).
+  hands over a one-time setup link (there is no public sign-up). Admins can turn on a second
+  step with an authenticator app (TOTP) for chosen accounts; it is off by default.
+  [Details →](TECHNICAL.md#authentication-settings)
 - **Single sign-on.** Optionally, sign in through your own OpenID Connect provider (tested with
-  Authelia). Password sign-in is then limited to your local network.
+  Authelia). Password sign-in is then limited to your local network (an admin setting, on by
+  default).
 - **Share trips with people.** The owner gives other accounts *editor* or *viewer* access, or
   hands the trip over. Everyone sees only their own trips and the ones shared with them.
 - **Plan together, live.** Avatars show who else has the trip open and what they're looking at.
@@ -227,8 +229,9 @@ first-run setup is armed.
 1. Start a new install with an **empty** data folder and `WANDERLOST_INITIAL_SETUP=on`.
 2. From a local address (loopback by default; add your LAN to `WANDERLOST_LOCAL_NETWORKS`, or
    with Docker, the bridge network the requests arrive from), open `http://<host>:8420/setup`.
-3. Create the admin account, scan the two-step key into an authenticator app, and enter its
-   code. You are signed in. Setup is now closed for good, even if the switch stays set.
+3. Create the admin account. You are signed in. Setup is now closed for good, even if the switch
+   stays set. (Two-step codes are optional: turn them on later under *Settings → Admin →
+   Authentication*.)
 4. Set `WANDERLOST_REQUIRE_SIGNIN=on` and restart.
 5. Create the other accounts under *Settings → Admin*. Each gets a one-time setup link to pass
    on.

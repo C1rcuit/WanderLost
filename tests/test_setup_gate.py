@@ -239,7 +239,8 @@ class LostAccountsTests(GateBase):
 
     def test_deleted_users_json_fails_closed_after_restart_with_switch_still_set(self):
         os.remove(self.path("users.json"))
-        os.remove(self.path("users.json.bak"))
+        if os.path.exists(self.path("users.json.bak")):  # written only by a second save
+            os.remove(self.path("users.json.bak"))
         self.start(WANDERLOST_INITIAL_SETUP="on")
         self.assert_locked("marker")
 
@@ -271,7 +272,8 @@ class LostAccountsTests(GateBase):
 
     def test_recovery_by_rearming_on_the_host(self):
         os.remove(self.path("users.json"))
-        os.remove(self.path("users.json.bak"))
+        if os.path.exists(self.path("users.json.bak")):  # written only by a second save
+            os.remove(self.path("users.json.bak"))
         self.arm()
         self.start(WANDERLOST_REQUIRE_SIGNIN="on")  # the re-arm beats it
         self.assertEqual(self.state(), (setupgate.SETUP, "rearmed"))
@@ -338,7 +340,8 @@ class OIDCGateTests(OIDCBase):
     def test_lost_users_json_refuses_oidc_callback_and_break_glass(self):
         self.srv.stop()
         os.remove(os.path.join(self.dir, "users.json"))
-        os.remove(os.path.join(self.dir, "users.json.bak"))
+        if os.path.exists(os.path.join(self.dir, "users.json.bak")):  # only after a second save
+            os.remove(os.path.join(self.dir, "users.json.bak"))
         self.srv = Server(self.dir, rearm=False, **self.env)
         for h in (LOCAL, PUBLIC):
             s, _, r = self.srv.request("GET", "/oidc/start", headers=h, raw=True)

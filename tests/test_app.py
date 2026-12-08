@@ -139,6 +139,23 @@ def complete_2fa(srv, s, r, cookie=""):
     return s, cookie_value(r, "wl_session"), r
 
 
+def require_two_factor(srv, username):
+    """Server-side shortcut (no HTTP): the master 2FA switch on, the account
+    switched on and enrolled with a fresh secret, as an admin and the account
+    holder would do through Settings. Returns (user id, secret)."""
+    from unittest import mock
+    from wanderlost import totp
+    app = srv.httpd.app
+    app.auth_settings.update({"two_factor": True})
+    uid = app.users.by_username(username)["id"]
+    app.users.set_two_factor(uid, True)
+    secret = totp.new_secret()
+    code, t = two_factor_code(srv, uid, secret)
+    with mock.patch.object(totp, "clock", lambda: t):
+        assert app.users.enroll_totp(uid, secret, code)
+    return uid, secret
+
+
 def sign_in(srv, password, username=""):
     """(status, "wl_session=..." or None, response) for a sign-in, through
     the two-step code when the account needs one."""

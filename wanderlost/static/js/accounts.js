@@ -183,13 +183,11 @@ export function accountPanel() {
       toast('Password changed; your other sign-ins have ended');
     } catch (e) { toast(e.message, true); }
   };
-  const how = { oidc: ' with Authelia', password: ' with a password and code' }[me.sign_in_method] || '';
+  const how = { oidc: ' with Authelia', password: ' with a password' }[me.sign_in_method] || '';
   return el('div', { class: 'account-panel' },
     el('p', { class: 'small muted' }, 'Signed in as ', el('strong', {}, me.user.username),
-      me.user.is_admin ? ' (admin)' : '', how),
-    el('p', { class: 'small muted' }, me.user.has_totp ? 'Two-step codes are set up for password sign-ins.'
-      : 'Two-step codes are set up at your next password sign-in.',
-    me.user.oidc_linked ? ' Linked to Authelia.' : ''),
+      me.user.is_admin ? ' (admin)' : '', how, me.user.oidc_linked ? '. Linked to Authelia.' : ''),
+    twoFactorSection(me),
     el('div', { class: 'cat-row' }, el('label', { class: 'field' }, el('span', {}, 'Display name'), name),
       btn('Save name', saveName, 'small')),
     el('div', { class: 'form' },
@@ -197,6 +195,103 @@ export function accountPanel() {
       el('label', { class: 'field' }, el('span', {}, 'New password'), pw1),
       el('label', { class: 'field' }, el('span', {}, 'New password again'), pw2)),
     btn('Change password', changePw, 'small'));
+}
+
+/** Your own authenticator (two-step sign-in), shown only while an admin has
+ *  it switched on for you. Start makes a key that lives only in the server's
+ *  memory for this session; nothing is saved until a code confirms it, so
+ *  "Not now" (or closing the dialog) leaves the account as it was. Replacing
+ *  a working authenticator asks for the current password first. */
+function twoFactorSection(me) {
+  const tf = me.user.two_factor || {};
+  const box = el('div', { class: 'two-factor' });
+  if (!tf.enabled) {
+    return el('p', { class: 'small muted' }, 'Two-step sign-in is not turned on for your account.');
+  }
+  const idle = () => fill(box,
+    el('p', { class: 'small muted' }, tf.enrolled
+      ? 'Two-step sign-in is on: password sign-ins ask for a code from your authenticator app.'
+      : 'An admin has turned on two-step sign-in for you. Until you set up an authenticator app, your password alone signs you in.'),
+    tf.enrolled
+      ? el('div', { class: 'form' }, el('label', { class: 'field' }, el('span', {}, 'Current password'), current),
+        btn('Replace authenticator', start, 'small'))
+      : btn('Set up authenticator', start, 'small primary'));
+  const current = el('input', { type: 'password', autocomplete: 'current-password', maxlength: 1024 });
+  const start = async () => {
+    let d;
+    try {
+      d = await api('POST', '/me/two-factor/start', tf.enrolled ? { current: current.value } : {});
+    } catch (e) { toast(e.message, true); return; }
+    current.value = '';
+    const code = el('input', { type: 'text', inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: 7,
+      pattern: '[0-9 ]{6,7}', 'aria-label': 'Code from the authenticator app' });
+    const confirmIt = async () => {
+      try {
+        state.me = await api('POST', '/me/two-factor/confirm', { code: code.value });
+        toast(tf.enrolled ? 'Authenticator replaced' : 'Two-step sign-in is set up');
+        fill(box, twoFactorSection(state.me));
+      } catch (e) { toast(e.message, true); code.value = ''; code.focus(); }
+    };
+    fill(box,
+      el('p', { class: 'small' }, 'Add this account to an authenticator app (Aegis, Google Authenticator, 1Password, ...), then enter the code it shows. ',
+        el('a', { href: d.uri }, 'Open in an authenticator app'), ' (on this device), or enter the key by hand:'),
+      el('code', { class: 'code-box totp-secret' }, d.grouped),
+      el('div', { class: 'cat-row' }, code, btn('Confirm', confirmIt, 'small primary'),
+        btn('Not now', () => { toast('Nothing was changed'); idle(); }, 'small ghost')),
+      el('p', { class: 'small muted' }, 'Nothing is saved until the code is confirmed. The key expires in ',
+        Math.round((d.expires_in || 600) / 60), ' minutes.'));
+    code.focus();
+  };
+  idle();
+  return box;
+}
+
+/** Settings -> Admin -> Authentication (admins only; the server refuses
+ *  anyone else): the master two-step switch, the per-account switches, and
+ *  "Require SSO outside local networks". Each change applies at once. */
+export function authSettingsPanel() {
+  const box = el('div', { class: 'auth-settings' }, el('p', { class: 'small muted' }, 'Loading…'));
+  const refresh = async () => {
+    let s;
+    try { s = await api('GET', '/admin/auth'); } catch (e) { fill(box, el('p', { class: 'error small' }, e.message)); return; }
+    const put = async (body, undo) => {
+      try { await api('PUT', '/admin/auth', body); await loadMe(); refresh(); } catch (e) { undo(); toast(e.message, true); }
+    };
+    const master = el('input', { type: 'checkbox', checked: s.two_factor || null });
+    master.addEventListener('change', () => put({ two_factor: master.checked }, () => { master.checked = !master.checked; }));
+    const sso = el('input', { type: 'checkbox', checked: s.require_sso_remote || null });
+    sso.addEventListener('change', () => {
+      if (!sso.checked && !confirm('Allow password sign-in from any network? Accounts with two-step sign-in on and set up still need their code.')) {
+        sso.checked = true; return;
+      }
+      put({ require_sso_remote: sso.checked }, () => { sso.checked = !sso.checked; });
+    });
+    const row = (a) => {
+      const cb = el('input', { type: 'checkbox', checked: a.two_factor || null, 'aria-label': 'Two-step sign-in for ' + a.display_name });
+      cb.addEventListener('change', async () => {
+        if (!cb.checked && a.enrolled && !confirm('Turn two-step sign-in off for ' + a.display_name + '? Their authenticator is removed; '
+          + 'if it is turned on again they set up a new one.')) { cb.checked = true; return; }
+        try { await api('PATCH', '/users/' + encodeURIComponent(a.id), { two_factor: cb.checked }); await loadMe(); refresh(); } catch (e) { cb.checked = !cb.checked; toast(e.message, true); }
+      });
+      const status = !a.two_factor ? 'off' : a.enrolled ? 'on, code required' : 'on, not set up yet (password alone until they do)';
+      return el('li', { class: 'user-row' + (a.disabled ? ' disabled' : '') },
+        el('label', { class: 'user-name' }, cb, ' ', a.display_name, el('span', { class: 'muted small' }, ' @' + a.username)),
+        el('span', { class: 'small muted' }, status));
+    };
+    fill(box,
+      s.unreadable ? el('p', { class: 'error small' }, 'The authentication settings file could not be read, so the strict settings apply. Fix or remove it on the server.') : null,
+      el('label', { class: 'setting' }, master, ' Two-step sign-in (authenticator codes)'),
+      el('p', { class: 'small muted' }, 'Off: nobody is asked for a code. On: choose the accounts below. An account that is switched on ',
+        'but has not set up an authenticator signs in with its password and is offered the set-up; it is never locked out.'),
+      s.two_factor ? el('ul', { class: 'user-list' }, s.accounts.map(row)) : null,
+      el('label', { class: 'setting' }, sso, ' Require SSO outside local networks'),
+      el('p', { class: 'small muted' }, s.oidc
+        ? 'On: password sign-in works only from local networks, and everyone else signs in with Authelia. Off: password sign-in works from any network.'
+        : 'Single sign-on is not configured, so password sign-in works from any network whatever this says.',
+      ' First-admin setup is always local-only.'));
+  };
+  refresh();
+  return box;
 }
 
 function openAccount() {
@@ -247,7 +342,7 @@ export function adminPanel() {
           if (m !== null) patch(u, { email: m.trim() });
         }, 'small ghost'),
         u.has_totp ? btn('Reset 2FA', () => post(u, 'totp-reset', 'Remove ' + u.display_name + '’s authenticator? '
-          + 'They are signed out, and set up a new one at their next password sign-in.'), 'small ghost') : null,
+          + 'They are signed out, and sign in with their password alone until they set up a new one.'), 'small ghost') : null,
         u.oidc_linked ? btn('Unlink Authelia', () => post(u, 'oidc-unlink', 'Unlink ' + u.display_name + ' from their Authelia '
           + 'identity? Their next Authelia sign-in links again by username or e-mail.'), 'small ghost') : null,
         btn(u.is_admin ? 'Remove admin' : 'Make admin', () => patch(u, { is_admin: !u.is_admin }), 'small ghost'),
@@ -272,7 +367,7 @@ export function adminPanel() {
       el('p', { class: 'small muted' }, 'There is no sign-up: you create each account here and hand its owner a one-time code ',
         '(valid 48 hours) to set their own password.'),
       state.me && state.me.oidc ? el('p', { class: 'small muted' }, 'Sign in with Authelia creates an account on first use, ',
-        'or links to an existing one with the same username or e-mail. Passwords (with a 2FA code) work only on the home network.') : null);
+        'or links to an existing one with the same username or e-mail. Where passwords work, and who needs a code, is set under Authentication.') : null);
   };
   refresh();
   return box;
