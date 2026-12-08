@@ -1047,7 +1047,7 @@ select { color: var(--text); background: var(--surface); border: 1px solid var(-
 .presence .avatar:first-child { margin-left: 0; }
 .presence .avatar.me { border-color: rgba(255, 255, 255, .85); }
 .presence .avatar.more { background: rgba(12, 16, 22, .62); }
-/* "Emily changed this · just now": a small pill on the changed record,
+/* "Grace changed this · just now": a small pill on the changed record,
    fading in beside the list's flash (both off under reduced motion). */
 .live-host { position: relative; }
 .live-mark { position: absolute; top: 4px; right: 8px; z-index: 2; max-width: calc(100% - 16px); overflow: hidden;

@@ -33,7 +33,7 @@ export function showValue(field, v) {
   return String(v);
 }
 
-/** "Emily · 5 min ago" for one clash ("You" for this account elsewhere). */
+/** "Grace · 5 min ago" for one clash ("You" for this account elsewhere). */
 export function setBy(clash, now) {
   return (clash.by_name || 'Someone') + (clash.at ? ' · ' + ago(clash.at, now) : '');
 }

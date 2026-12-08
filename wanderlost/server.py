@@ -34,6 +34,12 @@ Standard library only. Configuration comes from the environment:
                           sign-in is for local requests only (see locality.py)
     WANDERLOST_LOCAL_NETWORKS, WANDERLOST_NONLOCAL_NETWORKS  override which peer
                           addresses count as local (see locality.py)
+    WANDERLOST_TRUSTED_PROXIES  reverse proxies (IPs/CIDRs, besides loopback) whose
+                          X-Forwarded-For names the client (see locality.py)
+    WANDERLOST_SOCKET_TIMEOUT  seconds a connection may sit idle in one read or
+                          write before it is closed (default: 60)
+    WANDERLOST_MAX_CONNECTIONS  connections handled at once; more get 503
+                          (default: 128)
     WANDERLOST_CONTACT    optional URL or email for whoever runs this instance,
                           added to the User-Agent sent to Wikimedia, Nominatim
                           and the ECB (their usage policies ask for one)
@@ -59,7 +65,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__, archive, auth, flightlog, flights, fx, ics, immich, live, photos, places, scheduler, search, settings
-from . import adminlog, assets, locality, oidc, sharelink, totp, trash
+from . import adminlog, assets, imgmeta, locality, oidc, setupgate, sharelink, totp, trash
 from .store import (IDEAS, KIND_WORDS, MAX_SHIFT_DAYS, ConflictError, Store, StoreError, TRIP_LISTS, apply_fields, blank, find, files_in,
                     VERSIONED, new_id, now_iso, shift_trip_dates)
 
@@ -136,6 +142,9 @@ UPLOAD_TYPES = {
     ".txt": ("text/plain; charset=utf-8", None),
 }
 IMAGE_EXTS = (".jpg", ".jpeg", ".png")
+# /files/<slug>/thumb/images/<name>: a photo's grid thumbnail (O2). Stored
+# files live only under images/ and attachments/, so this never names one.
+THUMB_PREFIX = "thumb/"
 MAX_JSON = 1 << 20
 
 # Where each kind of object may carry attachments / photos.
@@ -146,6 +155,15 @@ NEW_ITEM = {"flights": "flight", "reservations": "reservation",
 # Photo "source" values that mark a photo as fetched (replaceable by a refetch).
 FETCHED_SOURCES = ("wikimedia", "google")
 SYNC_PAUSE = 2.0  # seconds between entries in a trip-wide photo sync (Wikimedia throttles bursts)
+
+# Connection limits (audit L7). 128 handler threads covers the 64 live-update
+# streams live.py allows plus as many ordinary connections again; each idle
+# keep-alive connection is closed after the timeout, so they do not pile up.
+DEFAULT_SOCKET_TIMEOUT = 60.0
+DEFAULT_MAX_CONNECTIONS = 128
+BUSY_RESPONSE = (b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                 b"Content-Length: 25\r\nRetry-After: 5\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                 b"server busy, retry soon.\n")
 
 
 class Config:
@@ -167,8 +185,20 @@ class Config:
         self.scheduler_on = (env.get("WANDERLOST_SCHEDULER") or "on").strip().lower() not in ("off", "0", "false", "no")
         self.auto_cover = (env.get("WANDERLOST_AUTO_COVER") or "on").strip().lower() not in ("off", "0", "false", "no")
         self.secure_cookies = (env.get("WANDERLOST_SECURE_COOKIES") or "").strip().lower() in ("on", "1", "true", "yes")
+        # Audit M2: with no accounts the app fails closed unless first-run
+        # setup is armed (setupgate.py). REQUIRE_SIGNIN=on (production) makes
+        # an empty account list a hard 503 unless setup is re-armed on the host.
+        self.initial_setup = (env.get("WANDERLOST_INITIAL_SETUP") or "").strip().lower() in ("on", "1", "true", "yes")
+        self.require_signin = (env.get("WANDERLOST_REQUIRE_SIGNIN") or "").strip().lower() in ("on", "1", "true", "yes")
         self.oidc = oidc.Settings(env)
         self.locality = locality.Policy.from_env(env)
+        # Audit L7: a per-read/write socket timeout (an SSE stream writes a
+        # keepalive every live.KEEPALIVE = 20 s and never reads, so it is
+        # unaffected) and a cap on connections handled at once.
+        self.socket_timeout = float(env.get("WANDERLOST_SOCKET_TIMEOUT") or DEFAULT_SOCKET_TIMEOUT)
+        self.max_connections = int(env.get("WANDERLOST_MAX_CONNECTIONS") or DEFAULT_MAX_CONNECTIONS)
+        if not self.socket_timeout > 0 or self.max_connections < 1:
+            raise ValueError("WANDERLOST_SOCKET_TIMEOUT must be > 0 and WANDERLOST_MAX_CONNECTIONS >= 1")
         self.basemaps = {"streets": {"url": self.tile_url, "attribution": self.tile_attribution, "max_native_zoom": 19}}
         for name, var, url, attribution, native in (
                 ("dark", "DARK_TILE", DEFAULT_DARK_TILE_URL, DEFAULT_DARK_TILE_ATTRIBUTION, 16),
@@ -260,6 +290,7 @@ OIDC_QUERY_SECRETS = re.compile(r"([?&](?:code|state|session_state)=)[^&\s\"]+")
 GENERIC_LOGIN_ERROR = "That username and password do not match an account that can sign in."
 GENERIC_OIDC_ERROR = "Sign-in with Authelia did not work. Please try again."
 LOCAL_ONLY_ERROR = "Password sign-in is available only on the home network. Use Sign in with Authelia."
+LOCAL_ONLY_SETUP_ERROR = "This page is available only on the home network."
 
 
 class App:
@@ -267,8 +298,17 @@ class App:
 
     def __init__(self, config):
         self.config = config
+        # Before Store() creates its folders: the setup gate latches whether
+        # the data folder held app data at start (setupgate.py).
+        self.setup = setupgate.SetupGate(os.path.abspath(config.data_dir), config.initial_setup,
+                                         config.require_signin)
         self.store = Store(config.data_dir)
         self.users = auth.UserStore(self.store.root)
+        try:
+            if not self.users.is_empty():
+                self.setup.ensure_complete()  # existing installs gain the marker at start
+        except StoreError:
+            pass  # an unreadable users.json fails closed per request, as before
         self.sessions = auth.Sessions()
         self.pending_2fa = auth.PendingSignIns()
         self.throttle = auth.Throttle()
@@ -302,12 +342,27 @@ class App:
                     "img-src %s; connect-src 'self'; frame-src 'self'; object-src 'none'; "
                     "base-uri 'none'; form-action 'self'; frame-ancestors 'self'" % img_src)
 
+    def gate_state(self):
+        """(setupgate.NORMAL | SETUP | LOCKED, reason): see setupgate.py.
+        An unreadable users.json raises its 503 as before, except that a
+        configured shared password keeps the gate on without reading it (the
+        break-glass way back in, unchanged)."""
+        try:
+            empty = self.users.is_empty()
+        except StoreError:
+            if self.config.password:
+                return setupgate.NORMAL, "users-unreadable"
+            raise
+        return self.setup.state(not empty)
+
     @property
     def gate_on(self):
-        """Is sign-in required? Yes once any account exists or the shared
-        password is set. With neither, the app is open, as before accounts
-        (home LAN use), and offers the first-admin setup."""
-        return bool(self.config.password) or not self.users.is_empty()
+        """Is sign-in required? Yes, except in first-admin setup mode with no
+        shared password, where LOCAL requests act as the admin-equivalent
+        "open" principal (Handler._dispatch refuses every other request)."""
+        if self.config.password:
+            return True
+        return self.gate_state()[0] != setupgate.SETUP
 
     def break_glass_active(self):
         """Can the shared WANDERLOST_PASSWORD sign in? Only when it is set
@@ -541,7 +596,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             produce(out)
             out.finish()
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):  # gone, or stalled past the socket timeout
             self.close_connection = True
         except Exception as e:
             self.log_message("download %s failed: %r", filename, e)
@@ -557,7 +612,7 @@ class Handler(BaseHTTPRequestHandler):
             raise StoreError(415, "send JSON with Content-Type: application/json")
         try:
             return json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):  # RecursionError: nested too deep (L1)
             raise StoreError(400, "invalid JSON")
 
     def cookie(self, name):
@@ -626,6 +681,13 @@ class Handler(BaseHTTPRequestHandler):
         query = dict(urllib.parse.parse_qsl(url.query))
         self.principal = None
         try:
+            # Audit M2: no accounts means no sign-in at all (LOCKED, 503) or
+            # first-admin setup for local requests only (SETUP).
+            state, reason = self.app.gate_state()
+            if state == setupgate.LOCKED:
+                return self.locked_response(path, reason)
+            if state == setupgate.SETUP and not self.is_local():
+                return self.setup_refusal(path)
             if path == "/login":
                 return self.login(method)
             if path == "/login/2fa":
@@ -673,6 +735,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error_json(e.status, e.message)
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except TimeoutError:
+            # Audit L7: the client stalled past the socket timeout mid-body or
+            # mid-response. Not a fault of ours: no issue record, no 500 onto a
+            # half-sent response; the connection is closed.
+            self.close_connection = True
+            self.log_message("timed out: %s %s", method, sharelink.redact(path))
         except Exception as e:  # pragma: no cover - last-resort guard
             self.log_message("error: %r", e)
             try:
@@ -697,7 +765,9 @@ class Handler(BaseHTTPRequestHandler):
         What the principal may do with a trip is require_trip_role()'s job."""
         app = self.app
         if not app.gate_on:
-            return Principal("open")
+            # Setup mode: _dispatch already refused non-local requests; checked
+            # again here so this can never hand a remote request the admin.
+            return Principal("open") if self.is_local() else None
         sess = app.sessions.get(self.cookie_token(), touch=touch)
         if sess:
             if sess["kind"] == "breakglass" and app.break_glass_active():
@@ -767,7 +837,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def conflict_body(self, info):
         """The 409 reply: the store's conflict info plus names and a sentence,
-        e.g. "Emily edited this entry since you opened it"."""
+        e.g. "Grace edited this entry since you opened it"."""
         body = dict(info)
         body["updated_by_name"] = self.who(info.get("updated_by"))
         for c in body.get("clashes", []):
@@ -811,10 +881,18 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- admin panel records (adminlog.py) ------------------------------------
 
+    def forwarded_for(self):
+        """Every X-Forwarded-For header, in order, as one comma list: a proxy
+        that adds its own header line rather than extending the client's
+        must not leave the client's line as the only one read."""
+        return ", ".join(self.headers.get_all("X-Forwarded-For") or ()) or None
+
     def source_ip(self):
-        """The client's address for the records: the peer, or what the
-        local reverse proxy says it forwarded (locality.client_address)."""
-        return locality.client_address(self.client_ip(), self.headers.get("X-Forwarded-For"))
+        """The client's address: the peer, or, from a trusted proxy (loopback
+        or WANDERLOST_TRUSTED_PROXIES), the right-most untrusted
+        X-Forwarded-For hop (locality.py). Used for the sign-in and audit
+        records and the per-IP sign-in throttle (audit L4)."""
+        return self.app.config.locality.client_address(self.client_ip(), self.forwarded_for())
 
     def record_login(self, username, method, result, second_factor=None, reason=None):
         self.app.admin.login(username, self.source_ip(), method, result, second_factor, reason,
@@ -831,8 +909,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def is_local(self):
         """Did this request reach the app directly from a local source? From
-        the TCP peer, never a header a remote client controls (locality.py)."""
-        return self.app.config.locality.request_is_local(self.client_ip(), self.headers.get("X-Forwarded-For"))
+        the TCP peer, never a header a remote client controls; a trusted
+        proxy's header can only narrow it (locality.py)."""
+        return self.app.config.locality.request_is_local(self.client_ip(), self.forwarded_for())
 
     def password_allowed(self):
         """May this request use the password sign-in (and the pages that set
@@ -906,6 +985,37 @@ class Handler(BaseHTTPRequestHandler):
         self.form_page(status, "sign in", "/login", fields, "Sign in", message, foot, extra=extra, top=top,
                        button_class="" if oidc_on else " primary")
 
+    def locked_response(self, path, reason):
+        """503 for every request while no accounts exist and setup is not
+        armed (setupgate.LOCKED). A public request learns nothing beyond
+        "unavailable"; a local one also gets the reason and the on-host
+        recovery steps (never a web action)."""
+        self.close_connection = True  # the body, if any, is not read
+        local = self.is_local()
+        generic = "Wanderlost is temporarily unavailable."
+        detail = (setupgate.REASONS.get(reason, "") + "\n\n" + setupgate.RECOVERY) if local else ""
+        h = {"Cache-Control": "no-store"}
+        if path.startswith("/api/") or path.startswith("/files/"):
+            body = {"error": "service unavailable"}
+            if local:
+                body.update(detail=detail, reason=reason)
+            return self.send_json(503, body, h)
+        msg = '<p class="login-error" role="alert">%s</p>' % html.escape(generic)
+        if local:
+            msg += '<pre class="small">%s</pre>' % html.escape(detail)
+        page = LINK_PAGE % {"title": "unavailable", "script": "", "top": "", "foot": "", "message": msg}
+        return self.send_bytes(503, "text/html; charset=utf-8", page.encode("utf-8"), h)
+
+    def setup_refusal(self, path):
+        """A non-local request while first-admin setup mode is on: refused
+        like a public request for /setup (403, no sign-in offered)."""
+        self.close_connection = True
+        if path.startswith("/api/") or path.startswith("/files/"):
+            return self.send_json(403, {"error": "available only on the home network"}, {"Cache-Control": "no-store"})
+        msg = '<p class="login-error" role="alert">%s</p>' % html.escape(LOCAL_ONLY_SETUP_ERROR)
+        page = LINK_PAGE % {"title": "unavailable", "script": "", "top": "", "foot": "", "message": msg}
+        return self.send_bytes(403, "text/html; charset=utf-8", page.encode("utf-8"), {"Cache-Control": "no-store"})
+
     def local_only_refusal(self):
         """A password route asked for from outside while OIDC is on."""
         self.close_connection = True  # the body, if any, is not read
@@ -927,7 +1037,7 @@ class Handler(BaseHTTPRequestHandler):
             self.record_login(username, how, "failure", reason="sign-in form expired")
             return self.login_page(400, "The sign-in form had expired. Please try again.")
         password = form.get("password", "")[:auth.MAX_PASSWORD]
-        keys = ["ip:" + self.client_ip(), "user:" + (username or "<shared>")]
+        keys = ["ip:" + self.source_ip(), "user:" + (username or "<shared>")]
         wait = app.throttle.wait(keys)
         if wait:
             self.record_login(username, how, "failure", reason="throttled (too many failures)")
@@ -999,7 +1109,7 @@ class Handler(BaseHTTPRequestHandler):
         if not form["_form_ok"]:
             self.record_login(user["username"], "password", "failure", "not checked", "code form expired")
             return self.second_factor_page(400, pending, user, "The form had expired. Please try again.")
-        keys = ["ip:" + self.client_ip(), "user:" + user["username"]]
+        keys = ["ip:" + self.source_ip(), "user:" + user["username"]]
         wait = app.throttle.wait(keys)
         if wait:
             self.record_login(user["username"], "password", "failure", "not checked", "throttled (too many failures)")
@@ -1162,6 +1272,7 @@ class Handler(BaseHTTPRequestHandler):
                                                 auth.hash_password(pw))
         except StoreError as e:
             return self.form_page(e.status, "set up", "/setup", fields, "Create admin account", e.message)
+        app.setup.completed()  # marker written, arm file removed: setup never re-arms on its own
         self.audit("account-create", user["username"], {"is_admin": True, "first_admin": True}, principal=p)
         if p.session:
             app.sessions.revoke(key=p.session["key"])
@@ -1182,7 +1293,7 @@ class Handler(BaseHTTPRequestHandler):
         if not form["_form_ok"]:
             return self.form_page(400, "set your password", "/redeem", fields, "Set password",
                                   "The form had expired. Please try again.", script=script)
-        keys = ["ip:" + self.client_ip()]
+        keys = ["ip:" + self.source_ip()]
         wait = app.throttle.wait(keys)
         if wait:
             return self.form_page(429, "set your password", "/redeem", fields, "Set password",
@@ -1251,11 +1362,18 @@ class Handler(BaseHTTPRequestHandler):
         self.send_cached("text/html; charset=utf-8", body, etag, "private, no-cache", gz=gz, vary=True)
 
     def serve_file(self, rest):
+        """GET /files/<slug>/<images|attachments>/<name>: the stored file.
+        GET /files/<slug>/thumb/images/<name>: its grid thumbnail (O2, see
+        thumbs.py), or the stored file itself when it has none. Same
+        sign-in, role and headers either way; the original is never changed."""
         slug, _, rel = rest.partition("/")
+        thumb = rel.startswith(THUMB_PREFIX)
+        if thumb:
+            rel = rel[len(THUMB_PREFIX):]
         self.require_trip_role(slug, "viewer")
         path = self.app.store.file_path(slug, rel)
         ext = os.path.splitext(path)[1].lower()
-        if ext not in UPLOAD_TYPES or not os.path.isfile(path):
+        if ext not in UPLOAD_TYPES or not os.path.isfile(path) or (thumb and ext not in IMAGE_EXTS):
             raise StoreError(404, "no such file")
         headers = {"Cache-Control": "private, max-age=300",
                    "Content-Disposition": "inline"}
@@ -1263,10 +1381,16 @@ class Handler(BaseHTTPRequestHandler):
             # A PDF is a document: served inline from this origin, it
             # must not be able to run script here (security sweep F9).
             headers["Content-Security-Policy"] = "sandbox"
-        # A validator, so a revalidation after the 5 minutes is a 304
-        # rather than the whole photo again (perf pass, Dec 4).
-        st = os.stat(path)
-        etag = '"f%x-%x"' % (st.st_size, st.st_mtime_ns)
+        body = None
+        if thumb:
+            body, etag = self.app.store.thumbs.get(slug, rel, path)
+            ctype = "image/jpeg" if body is not None else UPLOAD_TYPES[ext][0]
+        if body is None:
+            # A validator, so a revalidation after the 5 minutes is a 304
+            # rather than the whole photo again (perf pass, Dec 4).
+            st = os.stat(path)
+            etag = '"f%x-%x"' % (st.st_size, st.st_mtime_ns)
+            ctype = UPLOAD_TYPES[ext][0]
         if assets.etag_matches(self.headers.get("If-None-Match"), etag):
             self.send_response(304)
             self.send_header("ETag", etag)
@@ -1274,9 +1398,10 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         headers["ETag"] = etag
-        with open(path, "rb") as f:
-            body = f.read()
-        self.send_bytes(200, UPLOAD_TYPES[ext][0], body, headers)
+        if body is None:
+            with open(path, "rb") as f:
+                body = f.read()
+        self.send_bytes(200, ctype, body, headers)
 
     # -- share links (U4; see sharelink.py) ------------------------------------
 
@@ -1302,13 +1427,14 @@ class Handler(BaseHTTPRequestHandler):
                 ctype += "; charset=utf-8"
             with open(path, "rb") as f:
                 return self.share_send(200, ctype, f.read())
-        if len(parts) not in (1, 3) or (len(parts) == 3 and parts[1] != "img"):
+        if len(parts) not in (1, 3) or (len(parts) == 3 and parts[1] not in ("img", "thumb")):
             return self.share_gone()
         slug = sharelink.resolve(self.app.store, parts[0])
         if slug is None:
             return self.share_gone()
         try:
-            trip = self.app.store.load(slug, persist=False)
+            # Read only (O1): the page and the image checks never change it.
+            trip = self.app.store.peek(slug, persist=False)
         except StoreError:
             return self.share_gone()
         if len(parts) == 1:
@@ -1324,8 +1450,35 @@ class Handler(BaseHTTPRequestHandler):
         ext = os.path.splitext(path)[1].lower()
         if ext not in IMAGE_EXTS or not os.path.isfile(path):
             return self.share_gone()
-        with open(path, "rb") as f:
-            return self.share_send(200, UPLOAD_TYPES[ext][0], f.read(), {"Content-Disposition": "inline"})
+        # O3: photo names are unique per upload and never rewritten, but a
+        # file can still be edited by hand, and a link can be revoked, so
+        # not immutable: 5 minutes, then a revalidation that runs the token
+        # check again (a revoked link gets the 404) and costs a 304, not the
+        # photo, when nothing changed. The page itself stays no-store.
+        body = None
+        if parts[1] == "thumb":
+            # The grid thumbnail (thumbs.py): its own metadata is already
+            # removed and it carries only an Orientation tag.
+            body, etag = self.app.store.thumbs.get(slug, rel, path)
+            ctype = "image/jpeg"
+        if body is None:
+            st = os.stat(path)
+            etag = '"s%x-%x-%x"' % (st.st_ino, st.st_size, st.st_mtime_ns)
+            ctype = UPLOAD_TYPES[ext][0]
+        cache = {"Cache-Control": "private, max-age=300", "ETag": etag}
+        if assets.etag_matches(self.headers.get("If-None-Match"), etag):
+            self.send_response(304)
+            for k, v in dict(sharelink.SHARE_HEADERS, **cache).items():
+                self.send_header(k, v)
+            self.end_headers()
+            return
+        if body is None:
+            with open(path, "rb") as f:
+                # Audit L3: a share-link viewer gets the photo without its
+                # EXIF/XMP (GPS, capture time, device). The stored file is
+                # never changed; signed-in viewers (serve_file) get it as stored.
+                body = imgmeta.strip(f.read())
+        return self.share_send(200, ctype, body, dict(cache, **{"Content-Disposition": "inline"}))
 
     def share_send(self, status, ctype, body, extra=None):
         h = dict(sharelink.SHARE_HEADERS)
@@ -1675,14 +1828,14 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET":
                 flights.sync_from_trips(app.store, fstore, now=stamp)
                 # The same visibility rule as /api/flightlog (flight_visible).
-                visible = [r for r in fstore.list() if self.flight_visible(r)]
                 return self.send_json(200, {"configured": bool(app.config.flightaware_key),
-                                            "flights": visible})
+                                            "flights": self.visible_flights(fstore)})
             if method == "POST":
                 return self.add_flight(fstore, now, stamp)
             raise StoreError(405, "method not allowed")
         if parts == ["export"]:
-            # The flight history the caller may see (the GET above's rule),
+            # The flight records the caller may see, as stored (a backup:
+            # per-owner records the list shadows or supersedes ride along),
             # streamed to the client: nothing is written under DATA_DIR.
             if method != "GET":
                 raise StoreError(405, "method not allowed")
@@ -1714,30 +1867,52 @@ class Handler(BaseHTTPRequestHandler):
         raise StoreError(404, "not found")
 
     def flight_visible(self, rec):
-        """Who sees a tracked flight: one that belongs to a trip, whoever may
-        open that trip; one added by hand, the account that added it (and
-        admins, who see every trip too). Hand-added records from before
-        accounts owned them carry no owner and show to everyone, as before.
-        A trip flight brought in by the flights import keeps its trip link
-        and has the importer as owner: while that trip is not on this
-        instance, the owner rule applies to it instead."""
-        link = rec.get("trip") or {}
+        """Who sees a tracked flight record (audit M1, 2026-12-07). A trip
+        sync record (no owner, a trip link): whoever may open that trip; a
+        deleted trip's flight stays hidden. A record with an owner (hand-
+        added or imported, per-owner or from before per-owner ids): its
+        owner, and admins, who see every trip too; a trip link on such a
+        record grants nothing. Hand-added records from before accounts
+        owned them carry neither and show to everyone, as before."""
         owner = rec.get("owner")
+        if owner:
+            return owner == self.principal.id or self.principal.is_admin
+        link = rec.get("trip") or {}
         if link.get("slug"):
             try:
                 return self.trip_role(link["slug"]) is not None
             except StoreError:   # no such trip here
-                if not owner:
-                    return False   # a deleted trip's flight stays hidden, as before
-        return not owner or owner == self.principal.id or self.principal.is_admin
+                return False
+        return True
+
+    def visible_flights(self, fstore):
+        """The Flights list for the caller: the shared records they may see,
+        then their per-owner records, less any whose flight is already in
+        the list, each shown with the shared record's live data once AeroAPI
+        has filled it (flights.superseding: the per-owner file is kept)."""
+        records = fstore.list()
+        by_id = {r["id"]: r for r in records}
+        out = [r for r in records if not flights.is_owned(r) and self.flight_visible(r)]
+        listed = {r["id"] for r in out}
+        for r in records:
+            if flights.is_owned(r) and self.flight_visible(r):
+                base = flights.base_id(r["id"])
+                if base not in listed:
+                    out.append(flights.superseding(r, by_id.get(base)))
+        return out
 
     def add_flight(self, fstore, now, stamp):
         """POST /api/flights: track a flight that is not on a trip, owned by
         the caller. Body: {flight: "AA 123" | "AAL123"} (or the older
         {airline, flight_number}), date (local departure, YYYY-MM-DD), and
         optionally origin, destination (IATA) and dep_time, arr_time (HH:MM
-        at each airport). Idempotent on ident + date: an existing record
-        comes back with already_tracked, never a second one. Inside the live
+        at each airport). The record is the caller's own, at its per-owner
+        id (audit M1): it never takes the flight's shared id, so it cannot
+        block or stand in for anyone's trip flight. Idempotent on ident +
+        date for what the caller can see: their own record, or a flight
+        they already see (on a trip), comes back with already_tracked. A
+        flight only another account tracks is invisible here: the answer
+        is the same as for an untracked one (audit L2). Inside the live
         window the normal lookup runs (same caps and counter as every other
         lookup); outside it, or when no lookup filled it, the hand-entered
         times become the snapshot."""
@@ -1775,20 +1950,26 @@ class Handler(BaseHTTPRequestHandler):
         rec = flights.new_record(ident, date, airline=airline, flight_number=number,
                                  origin=ends["origin"], destination=ends["destination"],
                                  manual=True, now=stamp)
+        base = rec["id"]
+        rec["id"] = flights.owned_id(base, self.principal.id)
         rec["owner"] = self.principal.id
-        # Trips first, so a flight that is on a trip but not yet registered
-        # is found as the trip's record (the trip link stays the source)
-        # rather than claimed here as a hand-added one.
+        rec["source"] = "hand"
+        # Trips first, so a flight that is on one of the caller's trips but
+        # not yet registered is found as the trip's record (the trip link
+        # stays the source) rather than added here as a hand-added one.
         flights.sync_from_trips(app.store, fstore, now=stamp)
-        existing = fstore.add(rec)
-        if existing is not None:
-            if not self.flight_visible(existing):
-                raise StoreError(409, "this flight is already tracked by another account")
-            from_trip = bool((existing.get("trip") or {}).get("slug"))
+        shared = fstore.get(base)
+        if shared is not None and self.flight_visible(shared):
+            from_trip = bool((shared.get("trip") or {}).get("slug"))
             return self.send_json(200, {
-                "flight": existing, "already_tracked": True, "from_trip": from_trip,
+                "flight": shared, "already_tracked": True, "from_trip": from_trip,
                 "message": ("Already tracked from a trip — the trip's flight stays the source"
                             if from_trip else "Already tracked")})
+        existing = fstore.add(rec)
+        if existing is not None:
+            return self.send_json(200, {
+                "flight": flights.superseding(existing, shared), "already_tracked": True,
+                "from_trip": False, "message": "Already tracked"})
         message = "Added"
         state = flights.window_state(date, now)
         if state is None and app.config.flightaware_key:
@@ -1800,7 +1981,7 @@ class Handler(BaseHTTPRequestHandler):
             rec["snapshot"] = flights.hand_snapshot(rec, dep_utc, arr_utc, now)
             rec["lookup_note"] = flights.HAND_NOTE if state is not None else flights.HAND_NOTE_UNTRACKED
         fstore.put(rec)
-        self.audit("flight-add", rec.get("id") or ident, {"ident": ident, "date": date})
+        self.audit("flight-add", base, {"ident": ident, "date": date})
         return self.send_json(201, {"flight": rec, "already_tracked": False, "from_trip": False,
                                     "message": message})
 
@@ -1819,7 +2000,7 @@ class Handler(BaseHTTPRequestHandler):
         # (it writes no lookups and no snapshots).
         flights.sync_from_trips(app.store, fstore, now=now.replace(microsecond=0).isoformat())
         entries = flightlog.gather(app.store, fstore, can_see=self.can_see,
-                                  can_see_record=self.flight_visible)
+                                  can_see_record=self.flight_visible, viewer=self.principal.id)
         configured = bool(app.config.flightaware_key)
         if parts == []:
             today = now.date().isoformat()
@@ -2083,15 +2264,24 @@ class Handler(BaseHTTPRequestHandler):
     def import_flights(self, fstore):
         """POST /api/flights/import: the raw bytes of a flights export (see
         archive.import_flights), spooled like a trip import and then
-        removed. Records already in the store are skipped, never replaced;
-        the rest belong to the caller."""
+        removed. Every record becomes the caller's own per-owner record;
+        one for a flight the caller already has (or already sees) is a
+        duplicate, reported and not written. The response lists each
+        record's outcome."""
         limit = self.app.config.max_import
         fd, tmp = tempfile.mkstemp(prefix=".import-upload-", suffix=".zip", dir=self.app.store.root)
         try:
             with os.fdopen(fd, "wb") as f:
                 if not self.read_body_to(f, limit):
                     raise StoreError(400, "empty file")
-            result = archive.import_flights(fstore, tmp, self.principal.id, limit)
+            # What the caller can already see, after the same idempotent
+            # trip registration the Flights list runs on read.
+            flights.sync_from_trips(self.app.store, fstore,
+                                    now=scheduler.now_local().replace(microsecond=0).isoformat())
+            known = {r["id"] for r in fstore.list()
+                     if not flights.is_owned(r) and self.flight_visible(r)}
+            result = archive.import_flights(fstore, tmp, self.principal.id, limit,
+                                            is_known=known.__contains__)
         finally:
             try:
                 os.unlink(tmp)
@@ -3203,7 +3393,53 @@ class ChunkedWriter:
 
 
 class WanderlostServer(ThreadingHTTPServer):
+    """One thread per connection, as ThreadingHTTPServer does, but at most
+    `max_connections` at once (audit L7): a connection over the cap is
+    answered 503 at once from the accept loop, never given a thread. The
+    listen backlog is 64 rather than the default 5, for page-load bursts."""
     daemon_threads = True
+    request_queue_size = 64
+    max_connections = DEFAULT_MAX_CONNECTIONS
+
+    def server_activate(self):
+        self.slots = threading.BoundedSemaphore(self.max_connections)
+        super().server_activate()
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.refuse_busy(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()  # the thread never started
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+    def refuse_busy(self, request):
+        """The 503 for a connection over the cap. This runs on the accept
+        loop, so nothing here may block: the socket is non-blocking, what
+        the client already sent is drained (closing with unread data would
+        reset the connection and lose the answer) and the reply is one small
+        send."""
+        try:
+            request.setblocking(False)
+            for _ in range(16):
+                if not request.recv(65536):
+                    break
+        except OSError:
+            pass  # nothing (more) to read yet
+        try:
+            request.send(BUSY_RESPONSE)
+            request.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        self.shutdown_request(request)
 
     def server_close(self):
         self.app.scheduler.stop()
@@ -3217,9 +3453,10 @@ def make_server(config=None):
     WANDERLOST_SCHEDULER=off): the app keeps itself current while it runs."""
     config = config or Config()
     app = App(config)
-    handler = type("BoundHandler", (Handler,), {"app": app})
+    handler = type("BoundHandler", (Handler,), {"app": app, "timeout": config.socket_timeout})
     httpd = WanderlostServer((config.host, config.port), handler, bind_and_activate=False)
     httpd.app = app
+    httpd.max_connections = config.max_connections
     try:
         httpd.server_bind()
         httpd.server_activate()
@@ -3237,6 +3474,9 @@ def main(argv=None):
     if "-h" in argv or "--help" in argv:
         print(__doc__.strip().replace("Wanderlost HTTP server", "python3 -m wanderlost [--sample [--serve]]\n\nWanderlost HTTP server", 1))
         return 0
+    # The fictional sample trip is the app's own, not the owner's data: a
+    # folder that was fresh before seeding still counts as a first run.
+    fresh = not setupgate.holds_app_data(os.path.abspath(config.data_dir))
     if "--sample" in argv:
         from .sample import seed_sample
         trip = seed_sample(Store(config.data_dir))
@@ -3252,6 +3492,8 @@ def main(argv=None):
         print("Wanderlost could not start: %s\n(data dir: %s, port: %s)" % (
             e, os.path.abspath(config.data_dir), config.port), file=sys.stderr)
         return 1
+    if fresh:
+        httpd.app.setup.fresh_at_start = True
     host, port = httpd.server_address[:2]
     print("Wanderlost %s serving http://%s:%d/  data: %s  password: %s  jobs: %s  immich: %s  oidc: %s" % (
         __version__, host, port, httpd.app.store.root,
@@ -3260,6 +3502,21 @@ def main(argv=None):
         "on (password sign-in local only)" if config.oidc.enabled else "off"), flush=True)
     if config.oidc.secret and config.oidc.problem:
         print("WARNING: OIDC sign-in is OFF: %s" % config.oidc.problem, file=sys.stderr, flush=True)
+    try:
+        state, reason = httpd.app.gate_state()
+    except StoreError as e:
+        state, reason = "locked", e.message
+    print("sign-in gate: %s%s  require_signin: %s" % (
+        state, " (%s)" % reason if reason else "", "on" if config.require_signin else "off"), flush=True)
+    if state == setupgate.LOCKED:
+        print("WARNING: no accounts: every request is refused (503). %s\n%s" % (
+            setupgate.REASONS.get(reason, reason), setupgate.RECOVERY), file=sys.stderr, flush=True)
+    elif state == setupgate.SETUP:
+        print("NOTE: first-admin setup mode: only local requests are served; open /setup to create the admin.",
+              file=sys.stderr, flush=True)
+    elif config.initial_setup:
+        print("NOTE: WANDERLOST_INITIAL_SETUP is set but setup is complete; it has no effect and can be removed.",
+              file=sys.stderr, flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

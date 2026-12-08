@@ -41,16 +41,9 @@ body.sv { margin: 0; background: var(--bg); color: var(--ink);
 .sv-desc { font-size: .92rem; color: var(--muted); }
 .sv-photos { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .sv-photos img { width: 160px; height: 110px; object-fit: cover; border-radius: 6px; background: var(--line); }
-.sv-list, .sv-check, .sv-cats { list-style: none; margin: 0; padding: 0; }
+.sv-list { list-style: none; margin: 0; padding: 0; }
 .sv-list li { padding: 8px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .sv-list li:first-child { border-top: 0; }
-.sv-check li { padding: 3px 0; }
-.sv-check .sv-done { color: var(--muted); text-decoration: line-through; }
-.sv-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-.sv-budget + .sv-budget { margin-top: 12px; }
-.sv-budget p { margin: 0 0 6px; }
-.sv-cats li { display: flex; justify-content: space-between; gap: 12px; padding: 2px 0; border-top: 1px dotted var(--line); }
-.sv-cats span { font-variant-numeric: tabular-nums; }
 .sv-foot { text-align: center; color: var(--muted); font-size: .85rem; padding: 0 0 24px; }
 .sv-gone { padding-top: 15vh; text-align: center; }
 .sv-pin-wrap { background: none; border: 0; }

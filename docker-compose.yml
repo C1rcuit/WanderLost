@@ -10,8 +10,15 @@ services:
     environment:
       DATA_DIR: /data
       PORT: "8420"
-      # Optional access password; leave empty for none (home LAN use).
+      # Optional break-glass password (see README "Accounts and sign-in").
       WANDERLOST_PASSWORD: "${WANDERLOST_PASSWORD:-}"
+      # First run: set WANDERLOST_INITIAL_SETUP=on in .env with an empty ./data,
+      # and list the networks you will open /setup from (requests arrive from
+      # the Docker bridge, so include it), e.g. 172.16.0.0/12,192.168.1.0/24.
+      # Without accounts and without the switch the app answers 503 (audit M2).
+      WANDERLOST_INITIAL_SETUP: "${WANDERLOST_INITIAL_SETUP:-}"
+      WANDERLOST_REQUIRE_SIGNIN: "${WANDERLOST_REQUIRE_SIGNIN:-}"
+      WANDERLOST_LOCAL_NETWORKS: "${WANDERLOST_LOCAL_NETWORKS:-}"
       MAX_UPLOAD_MB: "${MAX_UPLOAD_MB:-25}"
       MAX_IMPORT_MB: "${MAX_IMPORT_MB:-2048}"
       # Optional: fetch entry photos from Google Places instead of Wikimedia.

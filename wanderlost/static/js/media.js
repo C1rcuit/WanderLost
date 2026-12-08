@@ -2,7 +2,7 @@
  * the per-item files panel, and photo fetch / trip-wide sync. */
 
 import { el, fill, btn, toast, fmtSize, hasCoords, setDayOverrides } from './util.js';
-import { state, api, write, fileUrl, findItem, rerender } from './state.js';
+import { state, api, write, fileUrl, thumbUrl, findItem, rerender } from './state.js';
 import { modal, pickFiles, upload } from './ui.js';
 import { immichOn, immichPicker } from './immich.js';
 
@@ -66,7 +66,7 @@ export function photoThumbs(photos) {
   const more = photos.length - n;
   return el('div', { class: 'thumbs' }, photos.slice(0, n).map((p, i) =>
     el('button', { type: 'button', class: 'thumb-btn', title: p.caption || 'Open photo', onclick: open(i) },
-      el('img', { class: 'thumb', src: fileUrl(p.file), alt: p.caption || 'Photo', loading: 'lazy', decoding: 'async', width: 72, height: 54 }))),
+      el('img', { class: 'thumb', src: thumbUrl(p.file), alt: p.caption || 'Photo', loading: 'lazy', decoding: 'async', width: 72, height: 54 }))),
   more ? el('button', { type: 'button', class: 'thumb-btn', title: 'Show all ' + photos.length + ' photos',
     'aria-label': more + ' more photos', onclick: open(n) }, el('span', { class: 'thumb more' }, '+' + more)) : null);
 }
@@ -94,7 +94,7 @@ export function filesPanel(ownerId, kind) {
           toast('Saved');
         });
         const thumb = isPhotos
-          ? el('img', { class: 'thumb', src: fileUrl(it.file), alt: it.caption || 'Photo', loading: 'lazy', decoding: 'async', width: 72, height: 54, onclick: () => gallery(list(), idx) })
+          ? el('img', { class: 'thumb', src: thumbUrl(it.file), alt: it.caption || 'Photo', loading: 'lazy', decoding: 'async', width: 72, height: 54, onclick: () => gallery(list(), idx) })
           : el('button', { type: 'button', class: 'doc-icon', onclick: () => previewAttachment(it), title: 'Preview' }, docLabel(it));
         return el('div', { class: 'file-row' }, thumb, nameInput,
           isPhotos ? sourceLink(it) : el('span', { class: 'muted small' }, fmtSize(it.size)),

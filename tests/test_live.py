@@ -452,15 +452,15 @@ print(JSON.stringify([L.focusWords('day:d-2', trip), L.focusWords('day:d-1', tri
     def test_initials_and_colours(self):
         out = self.run_logic("""
 const P = ['#111111', '#222222', '#333333'];
-print(JSON.stringify([L.initials('Emily Example'), L.initials('fictional-olive'), L.initials('ada'),
+print(JSON.stringify([L.initials('Grace Example'), L.initials('fictional-olive'), L.initials('ada'),
   L.initials(''), L.initials('  Zoë  van   Dam '), L.avatarColor('u-1', P) === L.avatarColor('u-1', P),
   P.includes(L.avatarColor('u-2', P)), L.avatarColor('', P)]));""")
-        self.assertEqual(out, ["EE", "FO", "AD", "?", "ZD", True, True, "#111111"])
+        self.assertEqual(out, ["GE", "FO", "AD", "?", "ZD", True, True, "#111111"])
 
     def test_marker_and_notice_text(self):
         out = self.run_logic("""
 const now = Date.parse('2030-05-02T12:00:00Z');
-const c = (o) => Object.assign({ user_id: 'u-2', display_name: 'Emily', kind: 'update', ts: '2030-05-02T11:59:50Z' }, o);
+const c = (o) => Object.assign({ user_id: 'u-2', display_name: 'Grace', kind: 'update', ts: '2030-05-02T11:59:50Z' }, o);
 print(JSON.stringify([
   L.markerText(c({}), 'u-1', now), L.markerText(c({ kind: 'create' }), 'u-1', now),
   L.markerText(c({}), 'u-2', now), L.markerText(c({ ts: '2030-05-02T11:55:00Z' }), 'u-1', now),
@@ -469,10 +469,10 @@ print(JSON.stringify([
   L.viewerTitle({ user_id: 'u-1', display_name: 'Ada', focus: 'section:ideas' }, 'u-1', { days: [] }),
   L.sameViewers([{ user_id: 'a', display_name: 'A', focus: 'x', idle_s: 1 }], [{ user_id: 'a', display_name: 'A', focus: 'x', idle_s: 9 }]),
   L.sameViewers([{ user_id: 'a', display_name: 'A', focus: 'x' }], [{ user_id: 'a', display_name: 'A', focus: 'y' }])]));""")
-        self.assertEqual(out[:5], ["Emily changed this · just now", "Emily added this · just now",
-                                   "You changed this · just now", "Emily changed this · 5 min ago",
+        self.assertEqual(out[:5], ["Grace changed this · just now", "Grace added this · just now",
+                                   "You changed this · just now", "Grace changed this · 5 min ago",
                                    "Someone changed this · 3 h ago"])
-        self.assertTrue(out[5].startswith("Emily changed this elsewhere just now."))
+        self.assertTrue(out[5].startswith("Grace changed this elsewhere just now."))
         self.assertTrue(out[6].startswith("You (in another tab) deleted this just now."))
         self.assertEqual(out[7], "Ada (you) — in Ideas")
         self.assertEqual(out[8:], [True, False])

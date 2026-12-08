@@ -349,7 +349,8 @@ class ApiTests(unittest.TestCase):
     def setUp(self):
         self.data_dir = tempfile.mkdtemp()
         env = {"DATA_DIR": self.data_dir, "PORT": "0", "HOST": "127.0.0.1", "WANDERLOST_SCHEDULER": "off", "WANDERLOST_AUTO_COVER": "off",
-               "WANDERLOST_FLIGHTAWARE_KEY": "test-key-never-used"}
+               "WANDERLOST_FLIGHTAWARE_KEY": "test-key-never-used",
+               "WANDERLOST_INITIAL_SETUP": "on"}  # fresh dir, local setup (open) mode: audit M2
         self.httpd = make_server(Config(env))
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)

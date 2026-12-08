@@ -7,6 +7,7 @@
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now wanderlost
 #   loginctl enable-linger "$USER"   # keep it running when you are not logged in
+#   chmod -R go-rwx ~/wanderlost-data  # once, if the data predates UMask=0077 below
 #
 # %h is your home directory. Secrets (WANDERLOST_PASSWORD,
 # WANDERLOST_IMMICH_API_KEY, ...) belong in the optional EnvironmentFile
@@ -29,6 +30,26 @@ EnvironmentFile=-%h/.config/wanderlost/env
 ExecStart=/usr/bin/python3 -m wanderlost
 Restart=on-failure
 RestartSec=5
+
+# Hardening. Every option below is enforced in a user unit without extra
+# privileges (checked on systemd 255): new files are private to you, the
+# process can never gain privileges, may open only IPv4/IPv6/Unix sockets,
+# may not change its execution domain, and may not map memory that is both
+# writable and executable (the app is pure Python: it needs none of that).
+UMask=0077
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+# Filesystem sandboxing needs a mount namespace. A user unit gets one only
+# where unprivileged user namespaces are allowed; where they are not (e.g.
+# Ubuntu 24.04+, kernel.apparmor_restrict_unprivileged_userns=1) systemd
+# ignores these options without a word, so they are left off rather than
+# promise protection they do not give. Where `unshare -U -r true` succeeds
+# for this user, enable them, keeping ReadWritePaths equal to DATA_DIR:
+#PrivateTmp=yes
+#ProtectSystem=strict
+#ReadWritePaths=%h/wanderlost-data
 
 [Install]
 WantedBy=default.target

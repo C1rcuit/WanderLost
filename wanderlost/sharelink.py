@@ -167,14 +167,26 @@ def state(meta, now=None):
 def resolve(store, token, now=None):
     """The slug of the live trip whose active link this token is, or None.
 
-    Every trip's digest is compared (constant-time, no early exit), so the
-    time taken does not depend on which trip matched, or on why a token
+    O3: a token seen before is looked up directly (token digest -> slug,
+    held on the store), then checked against that trip's meta.json as it is
+    NOW (the digest, is_active, trip.json present), so a revoked, expired,
+    replaced or deleted link is refused at once. Anything else (unknown
+    token, or an index entry that no longer checks out) takes the full scan
+    below, which also rebuilds the index.
+
+    The scan compares every trip's digest (constant-time, no early exit),
+    so its time does not depend on which trip matched, or on why a token
     failed. Deleted trips sit in .trash, outside the scan."""
     if not isinstance(token, str) or not TOKEN_RE.match(token):
         return None
-    given = token_hash(token).encode()
+    digest = token_hash(token)
+    given = digest.encode()
     now = now or _now()
-    found = None
+    index = getattr(store, "_share_index", None) or {}
+    slug = index.get(digest)
+    if slug is not None and _matches(store, slug, given, now):
+        return slug
+    found, fresh = None, {}
     try:
         names = sorted(os.listdir(store.trips_dir))
     except OSError:
@@ -190,9 +202,27 @@ def resolve(store, token, now=None):
         stored = link.get("token_hash") if isinstance(link, dict) else None
         if not isinstance(stored, str):
             continue
-        if hmac.compare_digest(given, stored.encode("utf-8", "replace")) and is_active(link, now):
+        active = is_active(link, now)
+        if active:
+            fresh[stored] = slug
+        if hmac.compare_digest(given, stored.encode("utf-8", "replace")) and active:
             found = slug
+    store._share_index = fresh  # replaced whole: readers never see it half-built
     return found
+
+
+def _matches(store, slug, given, now):
+    """Is `given` (a digest) the active link of live trip `slug` right now?"""
+    if not SLUG_RE.match(slug) or not os.path.isfile(os.path.join(store.trips_dir, slug, "trip.json")):
+        return False
+    try:
+        meta, _ = store.load_meta(slug)
+    except StoreError:
+        return False
+    link = meta.get("share_link")
+    stored = link.get("token_hash") if isinstance(link, dict) else None
+    return (isinstance(stored, str) and hmac.compare_digest(given, stored.encode("utf-8", "replace"))
+            and is_active(link, now))
 
 
 # ---------------------------------------------------------------------------
@@ -248,8 +278,8 @@ def allowed_images(trip):
 def view(trip):
     """The whitelist: exactly the fields the shared page shows. Anything
     not copied here (attachments, documents, confirmation codes, seats,
-    costs per item, booking notes, ideas, trip notes, activity, meta) never
-    reaches the page."""
+    costs, expenses and budget totals, the checklist, booking notes, ideas,
+    trip notes, activity, meta) never reaches the page."""
     photo = lambda p: {"file": _image_rel(p), "caption": _s(p.get("caption"))}  # noqa: E731
     days = []
     for i, d in enumerate(trip.get("days") or []):
@@ -281,39 +311,7 @@ def view(trip):
                     for f in trip.get("flights") or [] if isinstance(f, dict)],
         "reservations": [{k: _s(r.get(k)) for k in ("kind", "title", "provider", "start", "end", "address")}
                          for r in trip.get("reservations") or [] if isinstance(r, dict)],
-        "checklist": [{"label": _s(c.get("label")), "done": c.get("done") is True}
-                      for c in trip.get("checklist") or [] if isinstance(c, dict)],
-        "budget": budget(trip.get("expenses") or []),
     }
-
-
-def budget(expenses):
-    """Totals per currency (as util.js budgetTotals), with a per-category
-    breakdown. No conversion, and no line items."""
-    by = {}
-    for x in expenses:
-        if not isinstance(x, dict):
-            continue
-        cur = _s(x.get("currency")) or "USD"
-        b = by.setdefault(cur, {"currency": cur, "total": 0, "paid": 0, "count": 0, "unpriced": 0, "categories": {}})
-        b["count"] += 1
-        amount = _num(x.get("amount"))
-        if amount is None:
-            b["unpriced"] += 1
-            continue
-        cents = round(amount * 100)
-        b["total"] += cents
-        if _s(x.get("status")).lower() == "paid":
-            b["paid"] += cents
-        cat = _s(x.get("category")) or "Other"
-        b["categories"][cat] = b["categories"].get(cat, 0) + cents
-    out = []
-    for b in by.values():
-        out.append(dict(b, total=b["total"] / 100, paid=b["paid"] / 100,
-                        categories=[{"category": k, "total": v / 100}
-                                    for k, v in sorted(b["categories"].items(), key=lambda kv: -kv[1])]))
-    out.sort(key=lambda b: -b["count"])
-    return out
 
 
 # -- HTML ---------------------------------------------------------------------
@@ -345,18 +343,17 @@ def fmt_when(s):
     return out + (", " + time[:5] if sep and time else "")
 
 
-def fmt_money(amount, cur):
-    return "%s %s" % (cur, "{:,.2f}".format(amount))
-
-
 def _p(cls, text):
     return '<p class="%s">%s</p>' % (cls, esc(text)) if text else ""
 
 
 def _img(token, photo, cls=""):
+    """The cover is shown large and gets the photo; the itinerary's 160x110
+    tiles get the thumbnail route (O2), which falls back to the photo."""
     name = photo["file"].split("/", 1)[1]
-    return '<img%s src="/s/%s/img/%s" alt="%s"%s decoding="async">' % (
-        ' class="%s"' % cls if cls else "", esc(token), esc(name), esc(photo["caption"]),
+    return '<img%s src="/s/%s/%s/%s" alt="%s"%s decoding="async">' % (
+        ' class="%s"' % cls if cls else "", esc(token), "img" if cls == "sv-cover" else "thumb", esc(name),
+        esc(photo["caption"]),
         "" if cls == "sv-cover" else ' loading="lazy"')
 
 
@@ -436,24 +433,6 @@ def render(trip, token, basemap):
             for r in v["reservations"])
         sections.append('<section class="sv-block" aria-labelledby="sv-h-res"><h2 id="sv-h-res">Reservations</h2>'
                         '<ul class="sv-list">%s</ul></section>' % rows)
-    if v["checklist"]:
-        done = sum(1 for c in v["checklist"] if c["done"])
-        rows = "".join('<li class="%s"><span aria-hidden="true">%s</span> %s<span class="sv-sr">%s</span></li>' % (
-            "sv-done" if c["done"] else "", "✓" if c["done"] else "○", esc(c["label"]),
-            " (done)" if c["done"] else " (to do)") for c in v["checklist"])
-        sections.append('<section class="sv-block" aria-labelledby="sv-h-cl"><h2 id="sv-h-cl">Checklist</h2>'
-                        '<p class="sv-muted">%d of %d done</p><ul class="sv-check">%s</ul></section>' % (
-                            done, len(v["checklist"]), rows))
-    if v["budget"]:
-        blocks = []
-        for b in v["budget"]:
-            cats = "".join("<li>%s <span>%s</span></li>" % (esc(c["category"]), esc(fmt_money(c["total"], b["currency"])))
-                           for c in b["categories"])
-            note = (" · %d without an amount" % b["unpriced"]) if b["unpriced"] else ""
-            blocks.append('<div class="sv-budget"><p><strong>%s</strong> in total, %s paid%s</p><ul class="sv-cats">%s</ul></div>' % (
-                esc(fmt_money(b["total"], b["currency"])), esc(fmt_money(b["paid"], b["currency"])), esc(note), cats))
-        sections.append('<section class="sv-block" aria-labelledby="sv-h-bu"><h2 id="sv-h-bu">Budget</h2>%s</section>'
-                        % "".join(blocks))
 
     dates = " – ".join(x for x in (fmt_date(v["start_date"]), fmt_date(v["end_date"])) if x)
     cover = _img(token, v["cover"], "sv-cover") if v["cover"] else ""

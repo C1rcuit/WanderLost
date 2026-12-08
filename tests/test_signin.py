@@ -430,10 +430,20 @@ class OIDCRejectionTests(OIDCBase):
         self.assert_refused(s, cookie_value(r, "wl_session"), 502)
 
     def test_no_accounts_yet_creates_nothing(self):
+        from tests.test_app import Server
+        from wanderlost import setupgate
         self.srv.stop()
         os.remove(os.path.join(self.dir, "users.json"))
-        from tests.test_app import Server
-        self.srv = Server(self.dir, **self.env)
+        # Audit M2: users.json lost after setup (the marker is there): every
+        # request is refused, OIDC included, before any sign-in can start.
+        self.srv = Server(self.dir, rearm=False, **self.env)
+        s, _, r = self.srv.request("GET", "/oidc/start", raw=True)
+        self.assertEqual((s, cookie_value(r, "wl_oidc")), (503, None))
+        # Setup re-armed on the host: still, OIDC never creates the first account.
+        arm = os.path.join(self.dir, setupgate.ARM_NAME)
+        open(arm, "w").close()
+        t = os.stat(os.path.join(self.dir, setupgate.MARKER_NAME)).st_mtime + 2
+        os.utime(arm, (t, t))
         s, cookie, _ = self.oidc_sign_in("sub-zed", preferred_username="fictional-zed")
         self.assertEqual((s, cookie), (403, None))
         self.assertFalse(os.path.exists(os.path.join(self.dir, "users.json")))

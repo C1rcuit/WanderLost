@@ -134,14 +134,38 @@ class ViewUnitTests(unittest.TestCase):
                                                      "attribution": "Example", "max_native_zoom": 19})
         self.assertIn("Harbour &lt;b&gt;walk&lt;/b&gt;", page)
         self.assertNotIn("<b>walk", page)
-        for shown in ("Fictional Fjord Week", "Bring a coat", "Day note", "Example Air", "EX 9", "Fictional Inn",
-                      "Pack boots", "1 of 2 done", "EUR 345.50", "EUR 300.00 paid", "1 without an amount", "Lodging"):
+        for shown in ("Fictional Fjord Week", "Bring a coat", "Day note", "Example Air", "EX 9", "Fictional Inn"):
             self.assertIn(shown, page)
         for hidden in ("TRIP-NOTE-PRIVATE", "ENTRY-CONF-123", "ENTRY-COST-77", "example.invalid/private",
                        "FLIGHT-PNR-XYZ", "SEAT-14C", "FLIGHT-NOTE-PRIVATE", "RES-CONF-555", "RES-COST-1",
                        "RES-NOTE-PRIVATE", "EXPENSE-LINE-LABEL", "IDEA-NOT-SHOWN", "attachments", "ticket.pdf",
                        "passport", "cc-scan", "Sneaky"):
             self.assertNotIn(hidden, page)
+
+    def test_no_budget_or_checklist(self):
+        """The shared page carries no expense, budget or checklist data at
+        all: not hidden, absent from the bytes sent and from the view."""
+        v = sharelink.view(self.TRIP)
+        self.assertNotIn("checklist", v)
+        self.assertNotIn("budget", v)
+        self.assertNotIn("expenses", v)
+        self.assertFalse(hasattr(sharelink, "budget"))
+        page = sharelink.render(self.TRIP, "T" * 43, {"url": "https://tiles.example.invalid/{z}/{x}/{y}.png",
+                                                     "attribution": "Example", "max_native_zoom": 19})
+        for gone in (
+                # checklist labels and its section
+                "Pack boots", "Charge camera", "Checklist", "of 2 done", "sv-check", "sv-h-cl", "(to do)",
+                # expense lines, categories, amounts, totals and the budget section
+                "EXPENSE-LINE-LABEL", "Ferry", "Snacks", "Lodging", "Transport", "Food", "Budget", "budget",
+                "sv-cats", "sv-h-bu", "300.00", "45.50", "345.50", "300", "45.5", "345.5",
+                "EUR", "in total", "paid", "without an amount"):
+            self.assertNotIn(gone, page)
+        # A trip with only a checklist and expenses still renders, with neither.
+        bare = {"name": "Fictional Bare", "checklist": self.TRIP["checklist"], "expenses": self.TRIP["expenses"]}
+        page = sharelink.render(bare, "T" * 43, {"url": "", "attribution": ""})
+        self.assertIn("Fictional Bare", page)
+        for gone in ("Pack boots", "Charge camera", "Checklist", "Budget", "EUR", "300", "Lodging"):
+            self.assertNotIn(gone, page)
 
 
 # -- over HTTP -----------------------------------------------------------------------
@@ -225,17 +249,25 @@ class ShareLinkTests(ShareBase):
         self.assertTrue(r.getheader("Content-Type").startswith("text/html"))
         page = body.decode()
         for shown in ("Fictional Shared Coast", "Lighthouse visit", "Meet at the gate", "14:00", "Example Air",
-                      "EX 42", "Fictional Guesthouse", "Pack the fictional map", "EUR 120.00", 'id="sv-map"'):
+                      "EX 42", "Fictional Guesthouse", 'id="sv-map"'):
             self.assertIn(shown, page)
+        # The trip has a checklist item and a paid expense: neither is sent.
+        # (Needles chosen so a random token or image name cannot contain them.)
+        for gone in ("Pack the fictional map", "Checklist", "Budget", "Rooms", "Lodging", "EUR 120", "120.00",
+                     " paid", "in total"):
+            self.assertNotIn(gone, page)
         self.assertNotIn("Fictional Sibling Secret", page)
         self.assertNotIn(self.slug, page)
         self.assertIsNone(r.getheader("Set-Cookie"))
         # The photos the page shows are served through the link.
-        for rel in (self.cover, self.photo):
-            img = "/s/%s/img/%s" % (d["token"], rel.split("/", 1)[1])
+        # The cover is the photo; itinerary tiles use the thumbnail route
+        # (O2), which for a PNG (no thumbnail) sends the photo itself.
+        for rel, route in ((self.cover, "img"), (self.photo, "thumb")):
+            img = "/s/%s/%s/%s" % (d["token"], route, rel.split("/", 1)[1])
             self.assertIn(img, page)
-            s, data, r = self.get(img)
-            self.assertEqual((s, data, r.getheader("Content-Type")), (200, PNG, "image/png"))
+            for r2 in ("img", "thumb"):
+                s, data, r = self.get("/s/%s/%s/%s" % (d["token"], r2, rel.split("/", 1)[1]))
+                self.assertEqual((s, data, r.getheader("Content-Type")), (200, PNG, "image/png"))
         # No expiry, and 7 days, are the other choices.
         d = self.mint(None)
         self.assertIsNone(d["expires_at"])
@@ -391,14 +423,19 @@ class SharedPageContentTests(ShareBase):
 
     def test_headers_on_page_assets_images_and_failures(self):
         tok = self.d["token"]
+        image = "/s/%s/img/%s" % (tok, self.cover.split("/", 1)[1])
+        thumb = "/s/%s/thumb/%s" % (tok, self.cover.split("/", 1)[1])
         paths = [self.d["path"], "/s/_/share.js", "/s/_/share.css", "/s/_/leaflet.js", "/s/_/leaflet.css",
-                 "/s/%s/img/%s" % (tok, self.cover.split("/", 1)[1]), "/s/" + sharelink.new_token(), "/s/_/nope.js"]
+                 image, thumb, "/s/" + sharelink.new_token(), "/s/_/nope.js"]
         for p in paths:
             s, _, r = self.get(p)
             self.assertIn(s, (200, 404), p)
             self.assertEqual(r.getheader("Referrer-Policy"), "no-referrer", p)
             self.assertEqual(r.getheader("X-Robots-Tag"), "noindex, nofollow", p)
-            self.assertEqual(r.getheader("Cache-Control"), "private, no-store", p)
+            # Photos (O3): 5 minutes, then revalidate (which re-checks the
+            # token); everything else, the page included, is never stored.
+            self.assertEqual(r.getheader("Cache-Control"),
+                             "private, max-age=300" if p in (image, thumb) else "private, no-store", p)
             self.assertEqual(len(r.msg.get_all("Referrer-Policy")), 1, p)
             csp = r.getheader("Content-Security-Policy")
             for d in ("connect-src 'none'", "form-action 'none'", "script-src 'self'", "frame-ancestors 'none'",

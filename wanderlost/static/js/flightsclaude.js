@@ -33,7 +33,8 @@
  *
  * "Export flights" downloads the flight history this account can see as a
  * ZIP (GET /api/flights/export); "Import flights" reads one back (POST
- * /api/flights/import): records already here are skipped, never replaced.
+ * /api/flights/import): each record becomes the importer's own; one for a
+ * flight they already have is reported as a duplicate, never replaced.
  *
  * Routes: #/flights (upcoming), #/flights/past (previous),
  *         #/flights/flight/<key> (detail); #/flights/claude/... also routes here. */
@@ -331,8 +332,13 @@ async function importFlights(button, done) {
   button.textContent = 'Importing…';
   try {
     const r = await api('POST', '/flights/import', file);
-    const parts = [r.added + ' added', r.skipped + ' skipped as already here'];
+    const parts = [r.added + ' added', r.skipped + ' already here (duplicates, not imported)'];
     if (r.rejected) parts.push(r.rejected + ' rejected as invalid');
+    const dups = (r.records || []).filter((x) => x.outcome === 'duplicate');
+    if (dups.length) {
+      parts.push('duplicates: ' + dups.slice(0, 5).map((x) => x.ident + ' ' + x.date).join(', ') +
+        (dups.length > 5 ? ' and ' + (dups.length - 5) + ' more' : ''));
+    }
     toast('Flights import: ' + parts.join(', '), r.rejected > 0);
     if (r.added) done();
   } catch (e) {
@@ -717,7 +723,7 @@ function drawRouteMap(node, d) {
   const ends = [d.path[0], d.path[d.path.length - 1]];
   [[ends[0], d.flight.origin], [ends[1], d.flight.destination]].forEach(([p, code]) => {
     L.circleMarker(p, { radius: 6, weight: 2, color: '#fff', fillColor: '#2f6fb0', fillOpacity: 1 })
-      .bindTooltip(code, { permanent: true, direction: 'top', offset: [0, -6] }).addTo(detailMap);
+      .bindTooltip(el('span', {}, String(code || '')), { permanent: true, direction: 'top', offset: [0, -6] }).addTo(detailMap);
   });
   detailMap.fitBounds(d.path, { padding: [28, 28] });
 }

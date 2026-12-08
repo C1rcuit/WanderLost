@@ -81,6 +81,8 @@ export async function api(method, path, body, retried) {
 
 export const tpath = (rest) => '/trips/' + encodeURIComponent(state.slug) + (rest || '');
 export const fileUrl = (rel) => '/files/' + encodeURIComponent(state.slug) + '/' + rel.split('/').map(encodeURIComponent).join('/');
+/** A photo's grid thumbnail (O2): a small derivative made by the server, or the photo itself when it has none. */
+export const thumbUrl = (rel) => '/files/' + encodeURIComponent(state.slug) + '/thumb/' + rel.split('/').map(encodeURIComponent).join('/');
 
 /** Take the trip from a write's reply (the reply itself for a trip PATCH,
  *  else its .trip) and redraw. */

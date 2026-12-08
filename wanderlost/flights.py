@@ -126,6 +126,70 @@ def flight_id(ident, date):
 
 
 # ---------------------------------------------------------------------------
+# Shared and per-owner records (audit M1, 2026-12-07)
+#
+# The shared record of a flight is DATA_DIR/flights/<IDENT>-<DATE>.json. Only
+# sync_from_trips creates it (no owner, with a trip link), and only an
+# AeroAPI lookup writes its snapshot. Hand-added and imported flights are
+# the account's own: <IDENT>-<DATE>.o-<12 hex>.json, carrying `owner` and
+# `source` ("hand" | "import"). They never take the shared id, so they can
+# neither block a trip's sync nor stand in for a trip flight's status, and
+# they show only to their owner (and admins, who see every trip).
+#
+# `aeroapi_at` is set by refresh_record on a successful lookup and nowhere
+# else (the import strips it). A shared record carrying it supersedes every
+# per-owner record of the same flight: they are kept on disk, untouched,
+# but their owners see the shared record's live data in their place.
+# ---------------------------------------------------------------------------
+
+OWNED_RE = re.compile(r"^(.+)\.o-[0-9a-f]{12}$")
+
+
+def owned_id(base, owner):
+    """The per-owner record id for flight `base` (IDENT-DATE) and `owner`."""
+    import hashlib
+    return "%s.o-%s" % (base, hashlib.sha256(str(owner).encode("utf-8")).hexdigest()[:12])
+
+
+def base_id(fid):
+    """IDENT-DATE for a shared or a per-owner record id."""
+    m = OWNED_RE.match(fid or "")
+    return m.group(1) if m else fid
+
+
+def is_owned(rec):
+    """A per-owner (hand-added or imported) record, not the shared one."""
+    return bool(OWNED_RE.match(rec.get("id") or ""))
+
+
+def trusted_for(rec, viewer):
+    """May this shared-id record's snapshot stand as a trip flight's status
+    for `viewer`? Yes when AeroAPI wrote it, when it is a trip sync record
+    (no owner: only lookups ever fill those), or when it is the viewer's own
+    (an owned record at the shared id, from before per-owner ids)."""
+    return bool(rec.get("aeroapi_at")) or not rec.get("owner") or rec.get("owner") == viewer
+
+
+SUPERSEDED_FIELDS = ("snapshot", "history", "events", "last_checked",
+                     "lookup_error", "lookup_note", "aeroapi_at")
+
+
+def superseding(own, shared):
+    """A per-owner record as its owner sees it: its own data, or, once the
+    shared record of the same flight holds newer AeroAPI data, a copy with
+    that live data in place (marked superseded). Nothing is written."""
+    if not shared or not shared.get("aeroapi_at"):
+        return own
+    if own.get("aeroapi_at") and own["aeroapi_at"] > shared["aeroapi_at"]:
+        return own
+    view = dict(own)
+    for k in SUPERSEDED_FIELDS:
+        view[k] = shared.get(k)
+    view["superseded_by"] = shared["id"]
+    return view
+
+
+# ---------------------------------------------------------------------------
 # The store: one human-readable JSON file per tracked flight.
 # ---------------------------------------------------------------------------
 
@@ -345,7 +409,7 @@ def sync_from_trips(store, fstore, now=None):
         if not slug:
             continue
         try:
-            trip = store.load(slug)
+            trip = store.peek(slug)  # read only (O1)
         except Exception:
             continue
         for f in trip.get("flights") or []:
@@ -767,6 +831,7 @@ def refresh_record(fstore, provider, record, now):
         for k in ("inbound_ident", "inbound_origin", "inbound_status"):
             snap[k] = prev.get(k)
     events = apply_snapshot(record, snap, at)
+    record["aeroapi_at"] = at   # authoritative data: see superseding()
     fstore.put(record)
     if events:
         return used, "updated: " + ", ".join(sorted({e["field"] for e in events}))
@@ -783,7 +848,13 @@ def watch(fstore, provider, now, sync=None):
     used_total = 0
     checked = 0
     notes = []
-    for rec in fstore.list():
+    records = fstore.list()
+    shared_ids = {r["id"] for r in records if not is_owned(r)}
+    for rec in records:
+        # A per-owner record is not looked up while the shared record of
+        # the same flight exists: that one is refreshed, and supersedes it.
+        if is_owned(rec) and base_id(rec["id"]) in shared_ids:
+            continue
         if used_total >= PER_RUN_CAP:
             notes.append("per-run cap reached")
             break

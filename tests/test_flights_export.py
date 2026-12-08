@@ -94,6 +94,13 @@ class FlightsExportImportTests(unittest.TestCase):
         a.ok(a.nora, "POST", "/api/flights", {"flight": "DL 9", "date": "2030-07-01"}, 201)
         a.fs.bump_usage("2030-01-01", 3)   # a _usage.json that must never ride along
 
+    def oid(self, base, user):
+        """A per-owner record id (audit M1: hand-added and imported flights)."""
+        return flights.owned_id(base, user["id"])
+
+    def summary(self, out):
+        return {k: v for k, v in out.items() if k != "records"}
+
     def stored(self, inst, fid):
         with open(os.path.join(inst.fs.dir, fid + ".json"), encoding="utf-8") as f:
             return json.load(f)
@@ -107,27 +114,29 @@ class FlightsExportImportTests(unittest.TestCase):
         self.assertRegex(r.getheader("Content-Disposition"),
                          r'^attachment; filename="wanderlost-flights-\d{4}-\d{2}-\d{2}\.zip"$')
         got = entries(body)
-        self.assertEqual(sorted(got), ["flights/AAL101-2030-06-01.json", "flights/UAL5-2020-08-01.json",
+        ua5 = self.oid("UAL5-2020-08-01", a.olive_u)
+        self.assertEqual(sorted(got), ["flights/AAL101-2030-06-01.json", "flights/%s.json" % ua5,
                                        "manifest.json"])
         self.assertFalse(any("_usage" in n for n in got))
         m = json.loads(got["manifest.json"])
         self.assertEqual((m["app"], m["format"], m["version"], m["count"]),
                          ("Wanderlost", archive.FLIGHTS_FORMAT, 1, 2))
         self.assertRegex(m["exported_at"], r"^\d{4}-\d{2}-\d{2}T")
-        for name in ("AAL101-2030-06-01", "UAL5-2020-08-01"):
+        for name in ("AAL101-2030-06-01", ua5):
             rec = json.loads(got["flights/%s.json" % name])
             on_disk = self.stored(a, name)
             on_disk.pop("owner", None)
             self.assertEqual(rec, on_disk)      # the store's own record, less the owner
             self.assertNotIn("owner", rec)
-        self.assertEqual(json.loads(got["flights/UAL5-2020-08-01.json"])["snapshot"]["status"], "arrived")
+        self.assertEqual(json.loads(got["flights/%s.json" % ua5])["snapshot"]["status"], "arrived")
         # Nothing was written into the data directory by the export.
         self.assertFalse([n for n in os.listdir(a.dir) if n.endswith(".zip") or n.startswith(".import")])
 
     def test_account_b_export_does_not_carry_account_a_private_flights(self):
         a = self.a
         got = entries(a.export(a.nora)[0])
-        self.assertEqual(sorted(got), ["flights/DAL9-2030-07-01.json", "manifest.json"])
+        self.assertEqual(sorted(got), ["flights/%s.json" % self.oid("DAL9-2030-07-01", a.nora_u),
+                                       "manifest.json"])
         self.assertEqual(json.loads(got["manifest.json"])["count"], 1)
         # The admin, who sees every flight, exports all three.
         self.assertEqual(len(entries(a.export(a.admin)[0])), 4)
@@ -140,7 +149,9 @@ class FlightsExportImportTests(unittest.TestCase):
         self.assertEqual(s, 401)
         s, _ = a.call(None, "POST", "/api/flights/import", make_zip([("manifest.json", manifest())]), headers=ZIP)
         self.assertIn(s, (401, 403))
-        self.assertEqual(a.files(), ["AAL101-2030-06-01.json", "DAL9-2030-07-01.json", "UAL5-2020-08-01.json"])
+        self.assertEqual(a.files(), sorted(["AAL101-2030-06-01.json",
+                                            self.oid("DAL9-2030-07-01", a.nora_u) + ".json",
+                                            self.oid("UAL5-2020-08-01", a.olive_u) + ".json"]))
 
     # -- round trip -----------------------------------------------------------
 
@@ -151,27 +162,38 @@ class FlightsExportImportTests(unittest.TestCase):
         self.addCleanup(b.tearDown)
         self.assertEqual(b.files(), [])
         out = b.import_(b.admin, body)
-        self.assertEqual(out, {"added": 3, "skipped": 0, "rejected": 0, "ignored": 0})
-        self.assertEqual(b.files(), a.files())
+        self.assertEqual(self.summary(out), {"added": 3, "skipped": 0, "rejected": 0, "ignored": 0})
+        self.assertEqual(sorted((r["id"], r["outcome"]) for r in out["records"]),
+                         [("AAL101-2030-06-01", "imported"), ("DAL9-2030-07-01", "imported"),
+                          ("UAL5-2020-08-01", "imported")])
         me = b.ok(b.admin, "GET", "/api/me")
         me_id = (me.get("user") or me).get("id")
-        for name in a.files():
-            fid = name[:-5]
-            src, dst = self.stored(a, fid), self.stored(b, fid)
+        src_ids = [n[:-5] for n in a.files()]
+        self.assertEqual(b.files(), sorted(flights.owned_id(flights.base_id(f), me_id) + ".json"
+                                           for f in src_ids))
+        for fid in src_ids:
+            base = flights.base_id(fid)
+            src = self.stored(a, fid)
+            dst = self.stored(b, flights.owned_id(base, me_id))
             src.pop("owner", None)
             self.assertEqual(dst.pop("owner"), me_id)
+            self.assertEqual(dst.pop("id"), flights.owned_id(base, me_id))
+            self.assertEqual(src.pop("id"), fid)
+            self.assertEqual(dst.pop("source"), "import")
+            src.pop("source", None)
+            self.assertIsNone(dst.pop("trip"))      # only a trip sync links a record to a trip
+            src.pop("trip")
             self.assertEqual(dst, src)          # record for record, apart from ownership
         # The trip flight's trip is not on B: it still shows, as the importer's.
         self.assertEqual(b.idents(b.admin), ["AAL101", "DAL9", "UAL5"])
         log = sorted(e["ident"] for e in b.ok(b.admin, "GET", "/api/flightlog")["flights"])
         self.assertEqual(log, ["AAL101", "DAL9", "UAL5"])
-        # And B's own export carries the same records.
+        # And B's own export carries the same records, now the importer's.
         again = entries(b.export(b.admin)[0])
-        first = entries(body)
-        self.assertEqual(sorted(again), sorted(first))
-        for n in first:
-            if n != "manifest.json":
-                self.assertEqual(json.loads(again[n]), json.loads(first[n]))
+        self.assertEqual(sorted(again), ["flights/%s.json" % n[:-5] for n in b.files()] + ["manifest.json"])
+        for n in b.files():
+            self.assertEqual(json.loads(again["flights/" + n]), {k: v for k, v in self.stored(b, n[:-5]).items()
+                                                                 if k != "owner"})
 
     def test_imported_flights_belong_to_the_importer_only(self):
         a = self.a
@@ -190,20 +212,33 @@ class FlightsExportImportTests(unittest.TestCase):
         self.assertEqual(b.import_(b.admin, body)["added"], 3)
         before = {n: read(os.path.join(b.fs.dir, n)) for n in b.files()}
         out = b.import_(b.admin, body)
-        self.assertEqual(out, {"added": 0, "skipped": 3, "rejected": 0, "ignored": 0})
+        self.assertEqual(self.summary(out), {"added": 0, "skipped": 3, "rejected": 0, "ignored": 0})
+        self.assertEqual([r["outcome"] for r in out["records"]], ["duplicate"] * 3)
         after = {n: read(os.path.join(b.fs.dir, n)) for n in b.files()}
         self.assertEqual(before, after)
 
     def test_an_existing_record_is_never_overwritten(self):
         a = self.a
-        changed = record("DAL9", "2030-07-01", lookup_note="fictional imported note")
-        body = make_zip([("manifest.json", manifest()), ("flights/DAL9-2030-07-01.json", rec_bytes(changed))])
-        before = read(os.path.join(a.fs.dir, "DAL9-2030-07-01.json"))
+        # Olive's own trip flight (its sync record) and Nora's hand-added DL9.
+        trip_path = os.path.join(a.fs.dir, "AAL101-2030-06-01.json")
+        nora_path = os.path.join(a.fs.dir, self.oid("DAL9-2030-07-01", a.nora_u) + ".json")
+        before = {p: read(p) for p in (trip_path, nora_path)}
+        body = make_zip([("manifest.json", manifest()),
+                         ("flights/AAL101-2030-06-01.json",
+                          rec_bytes(record("AAL101", "2030-06-01", lookup_note="fictional imported note"))),
+                         ("flights/DAL9-2030-07-01.json",
+                          rec_bytes(record("DAL9", "2030-07-01", lookup_note="fictional imported note")))])
         out = a.import_(a.olive, body)
-        self.assertEqual((out["added"], out["skipped"]), (0, 1))
-        self.assertEqual(read(os.path.join(a.fs.dir, "DAL9-2030-07-01.json")), before)
-        # Even a damaged file of that id stays as it is.
-        bad = os.path.join(a.fs.dir, "QQ1-2030-01-01.json")
+        self.assertEqual((out["added"], out["skipped"]), (1, 1))
+        outcomes = {r["id"]: r["outcome"] for r in out["records"]}
+        # Olive already sees AAL101 (her trip): a duplicate. DL9 is only
+        # Nora's, so Olive is told nothing about it (audit L2): hers now too.
+        self.assertEqual(outcomes, {"AAL101-2030-06-01": "duplicate", "DAL9-2030-07-01": "imported"})
+        for p, raw in before.items():
+            self.assertEqual(read(p), raw)
+        self.assertTrue(os.path.isfile(os.path.join(a.fs.dir, self.oid("DAL9-2030-07-01", a.olive_u) + ".json")))
+        # Even a damaged file at the importer's own id stays as it is.
+        bad = os.path.join(a.fs.dir, self.oid("QQ1-2030-01-01", a.olive_u) + ".json")
         with open(bad, "w") as f:
             f.write("{not json")
         out = a.import_(a.olive, make_zip([("manifest.json", manifest()),
@@ -229,10 +264,11 @@ class FlightsExportImportTests(unittest.TestCase):
             ("__MACOSX/flights/._BA2-2030-02-02.json", "junk"),
         ])
         out = a.import_(a.olive, body)
-        self.assertEqual(out, {"added": 1, "skipped": 0, "rejected": 4, "ignored": 3})
-        self.assertIn("BA2-2030-02-02.json", a.files())
+        self.assertEqual(self.summary(out), {"added": 1, "skipped": 0, "rejected": 4, "ignored": 3})
+        ba2 = self.oid("BA2-2030-02-02", a.olive_u)
+        self.assertIn(ba2 + ".json", a.files())
         self.assertEqual(a.fs.usage("2030-01-01")["count"], 3)   # the counter is untouched
-        self.assertEqual(self.stored(a, "BA2-2030-02-02")["owner"], a.olive_u["id"])
+        self.assertEqual(self.stored(a, ba2)["owner"], a.olive_u["id"])
 
     def test_trip_exports_and_non_zips_are_refused(self):
         a = self.a

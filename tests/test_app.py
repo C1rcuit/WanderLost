@@ -22,13 +22,19 @@ PDF = b"%PDF-1.4\n%fictional test file\n"
 
 
 class Server:
-    def __init__(self, data_dir, **env):
+    def __init__(self, data_dir, rearm=True, **env):
         # The scheduler thread stays off in tests (no job may reach the
         # network on its own); scheduler tests drive it directly. So does the
         # new-trip cover search; test_auto_cover.py turns it on with a fake source.
+        # First-run setup is armed (audit M2: with no accounts and nothing
+        # armed, the app answers 503): a fresh temp dir then runs in local
+        # setup mode, the old "open" mode, for these 127.0.0.1 requests.
+        # tests/test_setup_gate.py covers the other states.
         e = {"DATA_DIR": data_dir, "PORT": "0", "HOST": "127.0.0.1", "WANDERLOST_SCHEDULER": "off",
-             "WANDERLOST_AUTO_COVER": "off"}
+             "WANDERLOST_AUTO_COVER": "off", "WANDERLOST_INITIAL_SETUP": "on"}
         e.update(env)
+        if rearm:
+            rearm_if_needed(data_dir)
         self.httpd = make_server(Config(e))
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
@@ -56,6 +62,28 @@ class Server:
             return r.status, json.loads(payload or b"null")
         except ValueError:
             return r.status, payload
+
+
+def rearm_if_needed(data_dir):
+    """A restart of a no-account test server over data it wrote: the env
+    switch counts only for a fresh folder, so re-arm setup on the "host" as
+    an operator would (DATA_DIR/initial-setup.arm), and persistence tests keep
+    testing persistence. Folders with accounts, or fresh ones, are left alone."""
+    from wanderlost import setupgate
+    users = os.path.join(data_dir, "users.json")
+    try:
+        with open(users, encoding="utf-8") as f:
+            if json.load(f).get("users"):
+                return
+    except (OSError, ValueError, AttributeError):
+        pass
+    if setupgate.holds_app_data(data_dir):
+        arm = os.path.join(data_dir, setupgate.ARM_NAME)
+        open(arm, "a").close()
+        marker = os.path.join(data_dir, setupgate.MARKER_NAME)
+        if os.path.exists(marker):  # the re-arm must be newer than the marker
+            t = os.stat(marker).st_mtime + 2
+            os.utime(arm, (t, t))
 
 
 def cookie_value(r, name):

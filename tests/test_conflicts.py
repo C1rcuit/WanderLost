@@ -1,6 +1,6 @@
 """Record versions and conflict handling (U3).
 
-Two fictional people, Ada (admin, owns the trip) and Emily (editor), save
+Two fictional people, Ada (admin, owns the trip) and Grace (editor), save
 the same records one after the other, each from a copy loaded earlier: the
 interleavings a real race produces, driven through the server and the store
 directly (no threads racing). Nothing here touches the network."""
@@ -26,7 +26,7 @@ class MergeUnitTests(unittest.TestCase):
         return e
 
     def test_disjoint_fields_merge(self):
-        stored = self.stored(title="Emily's title", notes="")
+        stored = self.stored(title="Grace's title", notes="")
         apply, from_theirs, clashes = S.merge_save(
             "entry", stored, {"title": "Old", "notes": "Ada's note"}, {"title": "Old", "notes": ""})
         self.assertEqual(apply, {"notes": "Ada's note"})
@@ -34,7 +34,7 @@ class MergeUnitTests(unittest.TestCase):
         self.assertEqual(clashes, [])
 
     def test_same_field_different_values_clash(self):
-        stored = self.stored(title="Emily's title")
+        stored = self.stored(title="Grace's title")
         _, _, clashes = S.merge_save("entry", stored, {"title": "Ada's title"}, {"title": "Old"})
         self.assertEqual(clashes, ["title"])
 
@@ -44,7 +44,7 @@ class MergeUnitTests(unittest.TestCase):
         self.assertEqual((apply, from_theirs, clashes), ({"title": "Same"}, [], []))
 
     def test_no_base_means_a_difference_clashes(self):
-        stored = self.stored(title="Emily's title", notes="n")
+        stored = self.stored(title="Grace's title", notes="n")
         apply, _, clashes = S.merge_save("entry", stored, {"title": "Ada's", "notes": "n"}, None)
         self.assertEqual(clashes, ["title"])
         self.assertEqual(apply, {"notes": "n"})  # unchanged fields are never a clash
@@ -123,8 +123,8 @@ class StoreVersionTests(unittest.TestCase):
 
         def edit(t):
             t["days"][0]["title"] = "Arrival"
-        t, _ = self.store.mutate(self.slug, edit, by="u-emily")
-        self.assertEqual((t["days"][0]["version"], t["days"][0]["updated_by"]), (2, "u-emily"))
+        t, _ = self.store.mutate(self.slug, edit, by="u-grace")
+        self.assertEqual((t["days"][0]["version"], t["days"][0]["updated_by"]), (2, "u-grace"))
         t, _ = self.store.mutate(self.slug, lambda t: None, by="u-ada")
         self.assertEqual(t["days"][0]["version"], 2)  # nothing changed, nothing stamped
         self.assertEqual(self.disk()["version"], S.FORMAT_VERSION)  # the file format version is untouched
@@ -157,14 +157,14 @@ class StoreVersionTests(unittest.TestCase):
     def test_duplicated_day_starts_at_version_one(self):
         day = self.add_day()
         self.store.mutate(self.slug, lambda t: t["days"][0].update(title="x"), by="u-ada")
-        trip, copy = self.store.duplicate_day(self.slug, day["id"], by="u-emily")
+        trip, copy = self.store.duplicate_day(self.slug, day["id"], by="u-grace")
         self.assertEqual(trip["days"][0]["version"], 2)
-        self.assertEqual((copy["version"], copy["updated_by"]), (1, "u-emily"))
+        self.assertEqual((copy["version"], copy["updated_by"]), (1, "u-grace"))
 
     def test_two_users_interleaved_through_the_store(self):
         day = self.add_day()
         ada_copy = self.store.load(self.slug)["days"][0]
-        emily_copy = self.store.load(self.slug)["days"][0]
+        grace_copy = self.store.load(self.slug)["days"][0]
 
         def save(copy, fields, by):
             def fn(t):
@@ -175,13 +175,13 @@ class StoreVersionTests(unittest.TestCase):
                 return report
             return self.store.mutate(self.slug, fn, by=by)
 
-        _, report = save(emily_copy, {"title": "Emily's arrival", "notes": ""}, "u-emily")
+        _, report = save(grace_copy, {"title": "Grace's arrival", "notes": ""}, "u-grace")
         self.assertIsNone(report)
         trip, report = save(ada_copy, {"title": "", "notes": "Ada's note"}, "u-ada")
         self.assertEqual(report["from_theirs"], ["title"])
-        self.assertEqual((trip["days"][0]["title"], trip["days"][0]["notes"]), ("Emily's arrival", "Ada's note"))
+        self.assertEqual((trip["days"][0]["title"], trip["days"][0]["notes"]), ("Grace's arrival", "Ada's note"))
         with self.assertRaises(S.ConflictError) as cm:
-            save(emily_copy, {"title": "", "notes": "Emily's note"}, "u-emily")   # still at version 1
+            save(grace_copy, {"title": "", "notes": "Grace's note"}, "u-grace")   # still at version 1
         info = cm.exception.info
         self.assertEqual([c["field"] for c in info["clashes"]], ["notes"])
         self.assertEqual(self.disk()["days"][0]["notes"], "Ada's note")
@@ -199,15 +199,15 @@ class StoreVersionTests(unittest.TestCase):
 
 
 class ConflictApiTests(AccountsBase):
-    """Ada owns the trip; Emily edits it. Both use the real HTTP API."""
+    """Ada owns the trip; Grace edits it. Both use the real HTTP API."""
 
     def setUp(self):
         super().setUp()
         self.ada = self.bootstrap()
         self.ada_id = self.ok(self.ada, "GET", "/api/me")["user"]["id"]
-        self.emily, self.emily_u = self.add_user(self.ada, "fictional-emily")
+        self.grace, self.grace_u = self.add_user(self.ada, "fictional-grace")
         self.slug = self.ok(self.ada, "POST", "/api/trips", {"name": "Fictional shared trip"}, 201)["slug"]
-        self.ok(self.ada, "PUT", self.t("/access"), {"user_id": self.emily_u["id"], "role": "editor"})
+        self.ok(self.ada, "PUT", self.t("/access"), {"user_id": self.grace_u["id"], "role": "editor"})
         self.day = self.ok(self.ada, "POST", self.t("/days"), {"title": "Arrival"}, 201)["item"]
         self.entry = self.ok(self.ada, "POST", self.t("/days/%s/entries" % self.day["id"]),
                              {"title": "Old title", "notes": ""}, 201)["item"]
@@ -234,23 +234,23 @@ class ConflictApiTests(AccountsBase):
         body = dict(fields, base_version=loaded.get("version", 0), base={k: loaded.get(k) for k in fields})
         return self.ok(cookie, "PATCH", self.item(oid or loaded["id"]), body, status)
 
-    def emily_retitles(self):
+    def grace_retitles(self):
         loaded = dict(self.entry)
-        return self.save(self.emily, {"title": "Emily's title", "notes": ""}, loaded)["item"]
+        return self.save(self.grace, {"title": "Grace's title", "notes": ""}, loaded)["item"]
 
     # -- stamping ---------------------------------------------------------------
 
     def test_version_stamps_on_create_and_edit(self):
         self.assertEqual((self.entry["version"], self.entry["updated_by"]), (1, self.ada_id))
         self.assertTrue(self.entry["updated_at"])
-        item = self.emily_retitles()
-        self.assertEqual((item["version"], item["updated_by"]), (2, self.emily_u["id"]))
+        item = self.grace_retitles()
+        self.assertEqual((item["version"], item["updated_by"]), (2, self.grace_u["id"]))
         self.assertEqual(self.disk_entry()["version"], 2)
         last = self.activity()[-1]
         self.assertEqual((last["action"], last["record_id"], last["version"]), ("update", self.entry["id"], 2))
 
     def test_unchecked_saves_work_as_before(self):
-        self.emily_retitles()
+        self.grace_retitles()
         # No base_version: an API script or a one-tap control, last write wins.
         d = self.ok(self.ada, "PATCH", self.item(self.entry["id"]), {"title": "Script title"})
         self.assertEqual((d["item"]["title"], d["item"]["version"]), ("Script title", 3))
@@ -275,34 +275,34 @@ class ConflictApiTests(AccountsBase):
     # -- stale saves ------------------------------------------------------------
 
     def test_stale_save_with_disjoint_fields_merges(self):
-        self.emily_retitles()
+        self.grace_retitles()
         d = self.save(self.ada, {"title": "Old title", "notes": "Ada's note"}, self.entry)
         self.assertEqual((d["item"]["title"], d["item"]["notes"], d["item"]["version"]),
-                         ("Emily's title", "Ada's note", 3))
+                         ("Grace's title", "Ada's note", 3))
         self.assertEqual(d["merge"]["from_theirs"], ["title"])
         self.assertTrue(d["merge"]["merged"])
-        self.assertEqual((d["merge"]["by"], d["merge"]["by_name"]), (self.emily_u["id"], "Fictional-Emily"))
-        self.assertEqual((self.disk_entry()["title"], self.disk_entry()["notes"]), ("Emily's title", "Ada's note"))
+        self.assertEqual((d["merge"]["by"], d["merge"]["by_name"]), (self.grace_u["id"], "Fictional-Grace"))
+        self.assertEqual((self.disk_entry()["title"], self.disk_entry()["notes"]), ("Grace's title", "Ada's note"))
 
     def test_same_field_clash_409s_and_writes_nothing(self):
-        self.emily_retitles()
+        self.grace_retitles()
         before, lines = self.disk(), len(self.activity())
         s, body = self.call(self.ada, "PATCH", self.item(self.entry["id"]),
                             {"title": "Ada's title", "notes": "Ada's note", "base_version": 1,
                              "base": {"title": "Old title", "notes": ""}})
         self.assertEqual(s, 409)
         self.assertEqual(body["code"], "conflict")
-        self.assertEqual(body["error"], "Fictional-Emily edited this entry since you opened it")
+        self.assertEqual(body["error"], "Fictional-Grace edited this entry since you opened it")
         self.assertEqual((body["action"], body["kind"], body["record_id"]), ("update", "entry", self.entry["id"]))
         self.assertEqual((body["version"], body["base_version"]), (2, 1))
-        self.assertEqual((body["updated_by"], body["updated_by_name"]), (self.emily_u["id"], "Fictional-Emily"))
+        self.assertEqual((body["updated_by"], body["updated_by_name"]), (self.grace_u["id"], "Fictional-Grace"))
         clash, = body["clashes"]
         self.assertEqual({k: clash[k] for k in ("field", "theirs", "mine", "base", "by", "by_name")},
-                         {"field": "title", "theirs": "Emily's title", "mine": "Ada's title", "base": "Old title",
-                          "by": self.emily_u["id"], "by_name": "Fictional-Emily"})
+                         {"field": "title", "theirs": "Grace's title", "mine": "Ada's title", "base": "Old title",
+                          "by": self.grace_u["id"], "by_name": "Fictional-Grace"})
         self.assertTrue(clash["at"])
         self.assertEqual(body["resolved"], {"notes": "Ada's note"})
-        self.assertEqual(body["current"]["title"], "Emily's title")
+        self.assertEqual(body["current"]["title"], "Grace's title")
         self.assertNotIn("photos", body["current"])
         self.assertEqual(self.disk(), before)
         self.assertEqual(len(self.activity()), lines)
@@ -314,19 +314,19 @@ class ConflictApiTests(AccountsBase):
         self.assertEqual((d["item"]["title"], d["item"]["notes"], d["item"]["version"]), ("Ada's title", "Ada's note", 3))
 
     def test_both_changed_to_the_same_value_merges(self):
-        self.emily_retitles()
-        d = self.save(self.ada, {"title": "Emily's title", "notes": ""}, self.entry)
-        self.assertEqual(d["item"]["title"], "Emily's title")
+        self.grace_retitles()
+        d = self.save(self.ada, {"title": "Grace's title", "notes": ""}, self.entry)
+        self.assertEqual(d["item"]["title"], "Grace's title")
         self.assertEqual(d["merge"]["from_theirs"], [])
 
     def test_the_log_corrects_a_wrong_base(self):
         """A client whose snapshot picked up the other's value (a bug) must
         not turn an untouched field into a silent overwrite."""
-        self.emily_retitles()
+        self.grace_retitles()
         body = {"title": "Old title", "notes": "Ada's note", "base_version": 1,
-                "base": {"title": "Emily's title", "notes": ""}}
+                "base": {"title": "Grace's title", "notes": ""}}
         d = self.ok(self.ada, "PATCH", self.item(self.entry["id"]), body)
-        self.assertEqual(d["item"]["title"], "Emily's title")
+        self.assertEqual(d["item"]["title"], "Grace's title")
 
     def test_you_in_another_tab(self):
         self.save(self.ada, {"title": "Tab one"}, self.entry)
@@ -339,18 +339,18 @@ class ConflictApiTests(AccountsBase):
     def test_trip_fields_are_one_record(self):
         trip = self.ok(self.ada, "GET", self.t())
         self.assertEqual((trip["record_version"], trip["version"]), (1, 1))
-        d = self.ok(self.emily, "PATCH", self.t(), {"name": "Emily's name", "notes": "", "base_version": 1,
+        d = self.ok(self.grace, "PATCH", self.t(), {"name": "Grace's name", "notes": "", "base_version": 1,
                                                      "base": {"name": trip["name"], "notes": ""}})
-        self.assertEqual((d["record_version"], d["updated_by"]), (2, self.emily_u["id"]))
+        self.assertEqual((d["record_version"], d["updated_by"]), (2, self.grace_u["id"]))
         d = self.ok(self.ada, "PATCH", self.t(), {"name": trip["name"], "notes": "Ada's notes", "base_version": 1,
                                                    "base": {"name": trip["name"], "notes": ""}})
-        self.assertEqual((d["name"], d["notes"], d["merge"]["from_theirs"]), ("Emily's name", "Ada's notes", ["name"]))
+        self.assertEqual((d["name"], d["notes"], d["merge"]["from_theirs"]), ("Grace's name", "Ada's notes", ["name"]))
         s, body = self.call(self.ada, "PATCH", self.t(), {"name": "Ada's name", "base_version": 1,
                                                           "base": {"name": trip["name"]}})
         self.assertEqual((s, body["kind"], body["record_id"]), (409, "trip", None))
-        self.assertEqual(body["error"], "Fictional-Emily edited this trip's details since you opened it")
+        self.assertEqual(body["error"], "Fictional-Grace edited this trip's details since you opened it")
         self.assertNotIn("days", body["current"])
-        self.assertEqual(self.disk()["name"], "Emily's name")
+        self.assertEqual(self.disk()["name"], "Grace's name")
 
     def test_bad_base_fields_are_400(self):
         for bad in ({"title": "x", "base_version": "1"}, {"title": "x", "base_version": -1},
@@ -361,28 +361,28 @@ class ConflictApiTests(AccountsBase):
     # -- deletes and moves --------------------------------------------------------
 
     def test_delete_after_edit_409s(self):
-        self.emily_retitles()
+        self.grace_retitles()
         s, body = self.call(self.ada, "DELETE", self.item(self.entry["id"]) + "?base_version=1")
         self.assertEqual(s, 409)
         self.assertEqual((body["action"], body["version"], body["clashes"]), ("delete", 2, []))
-        self.assertEqual(body["error"], "Fictional-Emily edited this entry since you opened it")
+        self.assertEqual(body["error"], "Fictional-Grace edited this entry since you opened it")
         self.assertEqual(len(self.disk()["days"][0]["entries"]), 1)
         d = self.ok(self.ada, "DELETE", self.item(self.entry["id"]) + "?base_version=2")  # "Delete anyway"
         self.assertEqual(d["deleted"], self.entry["id"])
 
     def test_unchecked_delete_still_works(self):
-        self.emily_retitles()
+        self.grace_retitles()
         self.ok(self.ada, "DELETE", self.item(self.entry["id"]))
 
     def test_reorder_after_edit_409s(self):
         second = self.ok(self.ada, "POST", self.t("/days/%s/entries" % self.day["id"]), {"title": "Second"}, 201)["item"]
-        self.emily_retitles()
+        self.grace_retitles()
         s, body = self.call(self.ada, "POST", self.t("/move"), {"id": self.entry["id"], "index": 1, "base_version": 1})
         self.assertEqual((s, body["action"]), (409, "move"))
         self.assertEqual([e["id"] for e in self.disk()["days"][0]["entries"]], [self.entry["id"], second["id"]])
         d = self.ok(self.ada, "POST", self.t("/move"), {"id": self.entry["id"], "index": 1, "base_version": 2})
         moved = d["trip"]["days"][0]["entries"][1]
-        self.assertEqual((moved["id"], moved["version"], moved["title"]), (self.entry["id"], 2, "Emily's title"))
+        self.assertEqual((moved["id"], moved["version"], moved["title"]), (self.entry["id"], 2, "Grace's title"))
         # A day moving between days, and ideas: the same check.
         day2 = self.ok(self.ada, "POST", self.t("/days"), {"title": "Second day"}, 201)["item"]
         s, _ = self.call(self.ada, "POST", self.t("/move"), {"id": self.day["id"], "index": 1, "base_version": 0})
@@ -392,7 +392,7 @@ class ConflictApiTests(AccountsBase):
         self.assertEqual(s, 200)
 
     def test_reorder_without_versions_works_as_before(self):
-        self.emily_retitles()
+        self.grace_retitles()
         self.ok(self.ada, "POST", self.t("/move"), {"id": self.entry["id"], "index": 0})
 
 
@@ -406,10 +406,10 @@ class ConflictLogicTests(unittest.TestCase):
         return json.loads(r.stdout.strip())
 
     CONFLICT = """
-const conflict = { code: 'conflict', action: 'update', version: 5, updated_by_name: 'Emily',
-  error: 'Emily edited this entry since you opened it',
-  clashes: [{ field: 'title', theirs: 'Theirs T', mine: 'Mine T', by_name: 'Emily', at: '2030-05-02T11:55:00Z' },
-            { field: 'notes', theirs: 'Theirs N', mine: 'Mine N', by_name: 'Emily', at: '2030-05-02T11:59:50Z' }],
+const conflict = { code: 'conflict', action: 'update', version: 5, updated_by_name: 'Grace',
+  error: 'Grace edited this entry since you opened it',
+  clashes: [{ field: 'title', theirs: 'Theirs T', mine: 'Mine T', by_name: 'Grace', at: '2030-05-02T11:55:00Z' },
+            { field: 'notes', theirs: 'Theirs N', mine: 'Mine N', by_name: 'Grace', at: '2030-05-02T11:59:50Z' }],
   resolved: { time: '09:00', cost: '' },
   current: { id: 'e-1', title: 'Theirs T', notes: 'Theirs N', time: '10:00', cost: '', version: 5 } };
 """
@@ -448,19 +448,19 @@ print(JSON.stringify([C.fieldLabel('start_date'), C.fieldLabel('mystery_field'),
   C.showValue('travel', { mode: 'train', duration: '2 h', note: '' }), C.showValue('map_view', { lat: 1, lng: 2, zoom: 9 }),
   C.showValue('amount', 84.5), C.setBy(conflict.clashes[0], now), C.conflictIntro(conflict),
   C.conflictIntro(Object.assign({}, conflict, { action: 'delete', clashes: [] })),
-  C.savedNotice({ by_name: 'Emily', from_theirs: ['title', 'start_date'] }), C.savedNotice({ by_name: 'Emily', from_theirs: [] }),
+  C.savedNotice({ by_name: 'Grace', from_theirs: ['title', 'start_date'] }), C.savedNotice({ by_name: 'Grace', from_theirs: [] }),
   C.savedNotice(null), C.isConflict({ status: 409, data: { code: 'conflict' } }), C.isConflict({ status: 409, data: {} })]));""")
         self.assertEqual(out[:9], ["Start date", "mystery field", "(empty)", "Done", "a, b", "train · 2 h",
-                                   "A saved view (zoom 9)", "84.5", "Emily · 5 min ago"])
-        self.assertTrue(out[9].startswith("Emily changed 2 fields you also changed."))
-        self.assertEqual(out[10], "Emily edited this entry since you opened it. Delete it anyway, with their changes?")
-        self.assertEqual(out[11], "Saved. Newer changes from Emily were kept for: Title, Start date.")
+                                   "A saved view (zoom 9)", "84.5", "Grace · 5 min ago"])
+        self.assertTrue(out[9].startswith("Grace changed 2 fields you also changed."))
+        self.assertEqual(out[10], "Grace edited this entry since you opened it. Delete it anyway, with their changes?")
+        self.assertEqual(out[11], "Saved. Newer changes from Grace were kept for: Title, Start date.")
         self.assertEqual(out[12:14], ["Saved", "Saved"])  # nothing of theirs kept: a plain save
         self.assertEqual(out[14:], [True, False])
 
     def test_editor_notice_promises_only_what_the_server_does(self):
         r = run_js("""import * as L from 'file://%s/livelogic.js';
-print(L.editorNotice({ user_id: 'u-2', display_name: 'Emily', kind: 'update', ts: '2030-05-02T11:59:50Z' }, 'u-1',
+print(L.editorNotice({ user_id: 'u-2', display_name: 'Grace', kind: 'update', ts: '2030-05-02T11:59:50Z' }, 'u-1',
   Date.parse('2030-05-02T12:00:00Z')));""" % JS)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("over theirs", r.stdout)

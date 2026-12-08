@@ -17,6 +17,7 @@ slips, assigns ids where they are missing or duplicated, and keeps any keys
 it does not know about, so a hand-edited file never stops the app.
 """
 
+import collections
 import copy
 import datetime as _dt
 import json
@@ -161,6 +162,17 @@ class ConflictError(StoreError):
     def __init__(self, info):
         super().__init__(409, "this record changed since you opened it")
         self.info = info
+
+
+def json_copy(v):
+    """A deep copy of parsed JSON (dicts, lists, scalars): several times
+    faster than copy.deepcopy, which the trip cache pays on every load()."""
+    t = type(v)
+    if t is dict:
+        return {k: json_copy(x) for k, x in v.items()}
+    if t is list:
+        return [json_copy(x) for x in v]
+    return v
 
 
 def new_id(kind):
@@ -808,6 +820,13 @@ class Store:
         # Called as fn(slug, record) after each activity line is written
         # (the server's live-update hook); a failing listener is ignored.
         self.activity_listeners = []
+        # Parse cache (optimisation O1): slug -> (stamp, normalised trip).
+        # See _cached_parse for the rule.
+        self._parsed = collections.OrderedDict()
+        self._parsed_guard = threading.Lock()
+        # Photo thumbnails (O2), derivatives under DATA_DIR/cache/thumbs.
+        from .thumbs import Thumbs  # (a leaf module; imported here to keep store.py's imports flat)
+        self.thumbs = Thumbs(self.root)
         os.makedirs(self.trips_dir, exist_ok=True)
 
     def trip_lock(self, slug):
@@ -851,7 +870,7 @@ class Store:
             if not SLUG_RE.match(slug) or not os.path.isfile(os.path.join(d, "trip.json")):
                 continue
             try:
-                trip = self.load(slug)
+                trip = self.peek(slug)
             except StoreError as e:
                 out.append({"slug": slug, "name": slug, "error": e.message})
                 continue
@@ -866,31 +885,105 @@ class Store:
         return out
 
     def load(self, slug, persist=True):
-        """The trip, normalised. persist=False never writes (the share-link
-        view reads only, even when normalisation would fill in ids)."""
+        """The trip, normalised: a private copy the caller may change.
+        persist=False never writes (the share-link view reads only, even
+        when normalisation would fill in ids)."""
+        return json_copy(self.peek(slug, persist))
+
+    def peek(self, slug, persist=True):
+        """The trip, normalised, as held in the parse cache: SHARED with
+        every other caller and thread, so READ IT ONLY. For scans over many
+        trips (the trips list, flight sync and log, search, share links)
+        where a copy per trip would cost more than the parse saved. Anything
+        that changes the trip uses load() or mutate()."""
         path = os.path.join(self.trip_dir(slug), "trip.json")
+        hit = self._cache_hit(slug, path)
+        if hit is not None:
+            return hit
         with self.trip_lock(slug):
-            try:
-                with open(path, encoding="utf-8") as f:
-                    raw = json.load(f)
-            except FileNotFoundError:
-                raise StoreError(404, "no such trip")
-            except (ValueError, UnicodeDecodeError) as e:
-                raise StoreError(422, "trip.json could not be read: %s" % e)
-            trip, ids_added = normalise(raw)
-            if ids_added and persist:
-                # Persist new ids and filled-in fields at once, so ids handed
-                # to clients stay valid. A read-only data dir still loads.
-                try:
-                    self._write(slug, trip)
-                except OSError:
-                    pass
+            return self._cached_parse(slug, path, persist)
+
+    # Parse cache (O1). Rule: an entry is used only while trip.json has the
+    # very stamp it was parsed from: (inode, size, mtime_ns, ctime_ns), the
+    # UserStore pattern plus inode and ctime, so an atomic replace (a new
+    # inode: _write, editors, archive import, trash restore) always misses.
+    # Every write through the store also drops the entry (_write, under the
+    # trip lock), so a store write is never followed by a stale read even
+    # within one mtime tick. The residual case, a hand edit in place that
+    # keeps the size within the same timestamp tick, is the one UserStore
+    # accepts too. Errors are never cached. Bounded LRU: PARSE_CACHE_MAX.
+    PARSE_CACHE_MAX = 512
+
+    @staticmethod
+    def _stamp(st):
+        return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+    def _cache_hit(self, slug, path):
+        with self._parsed_guard:
+            got = self._parsed.get(slug)
+        if got is None:
+            return None
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None  # the miss path gives the proper 404
+        if self._stamp(st) != got[0]:
+            return None
+        with self._parsed_guard:
+            if slug in self._parsed:
+                self._parsed.move_to_end(slug)
+        return got[1]
+
+    def _cached_parse(self, slug, path, persist):
+        """Parse under the trip lock. The stamp is taken from the open file
+        itself (fstat), so the content cached is the content that stamp
+        describes, whatever renames happen around it."""
+        try:
+            with open(path, encoding="utf-8") as f:
+                stamp = self._stamp(os.fstat(f.fileno()))
+                with self._parsed_guard:
+                    got = self._parsed.get(slug)
+                if got is not None and got[0] == stamp:
+                    return got[1]  # another thread parsed it while we waited
+                raw = json.load(f)
+        except FileNotFoundError:
+            self._forget(slug)
+            raise StoreError(404, "no such trip")
+        except (ValueError, UnicodeDecodeError) as e:
+            self._forget(slug)
+            raise StoreError(422, "trip.json could not be read: %s" % e)
+        trip, ids_added = normalise(raw)
         trip["slug"] = slug
+        if ids_added:
+            if not persist:
+                return trip  # not cached: the next persisting load writes the ids
+            # Persist new ids and filled-in fields at once, so ids handed
+            # to clients stay valid. A read-only data dir still loads.
+            try:
+                self._write(slug, trip)
+            except OSError:
+                return trip
+            try:
+                stamp = self._stamp(os.stat(path))
+            except OSError:
+                return trip
+        with self._parsed_guard:
+            self._parsed[slug] = (stamp, trip)
+            self._parsed.move_to_end(slug)
+            while len(self._parsed) > self.PARSE_CACHE_MAX:
+                self._parsed.popitem(last=False)
         return trip
+
+    def _forget(self, slug):
+        with self._parsed_guard:
+            self._parsed.pop(slug, None)
 
     # -- write --------------------------------------------------------------
 
     def _write(self, slug, trip):
+        # Callers hold the trip lock, so no parse of the old file can be
+        # cached between this and the replace below (see the cache rule).
+        self._forget(slug)
         d = self.trip_dir(slug)
         os.makedirs(d, exist_ok=True)
         data = {k: v for k, v in trip.items() if k != "slug"}
@@ -1166,6 +1259,8 @@ class Store:
                 {"kind": "trip", "slug": slug, "path": "trips/" + slug}, by, when))
             try:
                 os.replace(d, os.path.join(trash, _trash.entry_name(slug)))
+                self._forget(slug)  # frees the memory; a later load is a 404 anyway
+                self.thumbs.forget_trip(slug)  # derivatives go with the trip (restore remakes them)
             except BaseException:
                 try:
                     os.unlink(os.path.join(d, _trash.RECORD))
@@ -1179,6 +1274,8 @@ class Store:
                 os.unlink(self.file_path(slug, rel))
             except (StoreError, FileNotFoundError):
                 pass
+            if isinstance(rel, str):
+                self.thumbs.forget(slug, rel)
 
     # -- app settings (DATA_DIR/settings.json, see settings.py) -------------
 

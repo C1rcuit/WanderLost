@@ -290,7 +290,8 @@ class ApiTests(unittest.TestCase):
     def setUp(self):
         self.data_dir = tempfile.mkdtemp()
         env = {"DATA_DIR": self.data_dir, "PORT": "0", "HOST": "127.0.0.1",
-               "WANDERLOST_SCHEDULER": "off", "WANDERLOST_AUTO_COVER": "off"}
+               "WANDERLOST_SCHEDULER": "off", "WANDERLOST_AUTO_COVER": "off",
+               "WANDERLOST_INITIAL_SETUP": "on"}  # fresh dir, local setup (open) mode: audit M2
         self.httpd = make_server(Config(env))
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever,
@@ -329,16 +330,19 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(rec["ident"], "AAL101")
         self.assertTrue(rec["manual"])
         self.assertFalse(out["already_tracked"])
+        # A hand-added flight is its adder's own (audit M1): open mode's "_open".
+        fid = flights.owned_id("AAL101-2030-06-01", "_open")
+        self.assertEqual(rec["id"], fid)
         status, data = self.req("GET", "/api/flights")
-        self.assertEqual([f["id"] for f in data["flights"]], ["AAL101-2030-06-01"])
-        status, err = self.req("POST", "/api/flights/AAL101-2030-06-01/refresh")
+        self.assertEqual([f["id"] for f in data["flights"]], [fid])
+        status, err = self.req("POST", "/api/flights/%s/refresh" % fid)
         self.assertEqual(status, 400)                           # no key: a typed refusal
         self.assertIn("not configured", err["error"])
-        status, _ = self.req("DELETE", "/api/flights/AAL101-2030-06-01")
+        status, _ = self.req("DELETE", "/api/flights/" + fid)
         self.assertEqual(status, 200)
         status, data = self.req("GET", "/api/flights")
         self.assertEqual(data["flights"], [])
-        status, _ = self.req("DELETE", "/api/flights/AAL101-2030-06-01")
+        status, _ = self.req("DELETE", "/api/flights/" + fid)
         self.assertEqual(status, 404)
 
     def test_trip_flights_auto_register_on_read(self):
@@ -698,7 +702,7 @@ class ManualAddTests(unittest.TestCase):
         b = self.base
         self.admin = b.bootstrap()
         self.olive, self.olive_user = b.add_user(self.admin, "fictional-olive")
-        self.nora, _ = b.add_user(self.admin, "fictional-nora")
+        self.nora, self.nora_user = b.add_user(self.admin, "fictional-nora")
         # No test here may reach a provider unless it installs a stub.
         self.net = StubTransport([])
         p = mock.patch.object(flights, "http_get_json", self.net)
@@ -716,21 +720,27 @@ class ManualAddTests(unittest.TestCase):
         out = self.add(self.olive, {"flight": "AA 101", "date": "2030-06-01",
                                     "origin": "ord", "destination": "LHR"})
         self.assertFalse(out["already_tracked"])
-        path = os.path.join(self.base.dir, "flights", "AAL101-2030-06-01.json")
+        # The caller's own per-owner record (audit M1): never the shared id.
+        fid = flights.owned_id("AAL101-2030-06-01", self.olive_user["id"])
+        self.assertEqual(out["flight"]["id"], fid)
+        self.assertFalse(os.path.exists(os.path.join(self.base.dir, "flights", "AAL101-2030-06-01.json")))
+        path = os.path.join(self.base.dir, "flights", fid + ".json")
         self.assertTrue(os.path.isfile(path))
         with open(path) as f:
             rec = json.load(f)
         self.assertTrue(rec["manual"])
         self.assertIsNone(rec["trip"])
         self.assertEqual(rec["owner"], self.olive_user["id"])
+        self.assertEqual(rec["source"], "hand")
         self.assertEqual((rec["origin"], rec["destination"]), ("ORD", "LHR"))
         # Far ahead: no lookup, no times typed -> no snapshot, the window note.
         self.assertIsNone(rec["snapshot"])
         self.assertEqual(rec["lookup_note"], flights.FUTURE_NOTE)
         self.assertEqual(self.net.calls, [])
-        # The record keeps the shape every other record has (plus its owner).
+        # The record keeps the shape every other record has (plus its owner
+        # and where it came from).
         ref = flights.new_record("X1", "2030-01-01")
-        self.assertEqual(set(rec) - set(ref), {"owner"})
+        self.assertEqual(set(rec) - set(ref), {"owner", "source"})
         self.assertEqual(set(ref) - set(rec), set())
 
     def test_icao_and_iata_forms_name_the_same_flight(self):
@@ -741,7 +751,7 @@ class ManualAddTests(unittest.TestCase):
         self.assertIsNone(flights.parse_flight("American"))
         a = self.add(self.olive, {"flight": "AA 123", "date": "2030-06-01"})
         b = self.add(self.olive, {"flight": "AAL123", "date": "2030-06-01"}, 200)
-        self.assertEqual(a["flight"]["id"], "AAL123-2030-06-01")
+        self.assertEqual(a["flight"]["id"], flights.owned_id("AAL123-2030-06-01", self.olive_user["id"]))
         self.assertTrue(b["already_tracked"])
 
     def test_duplicate_create_returns_the_existing_record(self):
@@ -752,7 +762,7 @@ class ManualAddTests(unittest.TestCase):
         self.assertFalse(again["from_trip"])
         self.assertEqual(again["flight"], first["flight"])
         names = [n for n in os.listdir(self.fs.dir) if n.endswith(".json") and not n.startswith("_")]
-        self.assertEqual(names, ["DAL9-2030-07-01.json"])
+        self.assertEqual(names, [flights.owned_id("DAL9-2030-07-01", self.olive_user["id"]) + ".json"])
 
     def test_a_trip_flight_stays_the_trips(self):
         b = self.base
@@ -776,13 +786,28 @@ class ManualAddTests(unittest.TestCase):
         self.assertEqual(self.idents(self.nora), [])
         self.assertEqual(self.idents(self.olive, "/api/flightlog"), ["UAL5"])
         self.assertEqual(self.idents(self.nora, "/api/flightlog"), [])
-        s, _ = self.base.call(self.nora, "GET", "/api/flightlog/UAL5-2030-08-01")
-        self.assertEqual(s, 404)
-        # Nora adding the same flight learns only that it is taken.
+        olive_fid = flights.owned_id("UAL5-2030-08-01", self.olive_user["id"])
+        for key in ("UAL5-2030-08-01", olive_fid):
+            s, _ = self.base.call(self.nora, "GET", "/api/flightlog/" + key)
+            self.assertEqual(s, 404)
+        # Nora adding the same flight learns nothing about Olive's (audit
+        # L2): the answer is the one an untracked flight gets, and she gets
+        # her own record.
+        with open(os.path.join(self.fs.dir, olive_fid + ".json"), "rb") as f:
+            olive_before = f.read()
         s, d = self.base.call(self.nora, "POST", "/api/flights", {"flight": "UA 5", "date": "2030-08-01"})
-        self.assertEqual(s, 409, d)
-        self.assertNotIn("flight", d)
-        self.assertEqual(self.idents(self.admin), ["UAL5"])   # admins see every flight, as every trip
+        self.assertEqual(s, 201, d)
+        self.assertFalse(d["already_tracked"])
+        self.assertEqual(d["message"], "Added")
+        self.assertNotIn("another account", json.dumps(d))
+        self.assertEqual(d["flight"]["owner"], self.nora_user["id"])
+        self.assertNotEqual(d["flight"]["id"], olive_fid)
+        with open(os.path.join(self.fs.dir, olive_fid + ".json"), "rb") as f:
+            self.assertEqual(f.read(), olive_before)
+        self.assertEqual(self.idents(self.nora), ["UAL5"])
+        self.assertEqual(self.idents(self.olive), ["UAL5"])
+        # Admins see every flight, as every trip: both accounts' records.
+        self.assertEqual(self.idents(self.admin), ["UAL5", "UAL5"])
 
     def test_a_past_flight_with_hand_entered_times_renders_them(self):
         out = self.add(self.olive, {"flight": "AA 101", "date": "2020-01-10", "origin": "ORD",
@@ -797,7 +822,8 @@ class ManualAddTests(unittest.TestCase):
         self.assertEqual(out["flight"]["history"], [])
         self.assertEqual(self.net.calls, [])
         log = self.base.ok(self.olive, "GET", "/api/flightlog")
-        e = next(x for x in log["flights"] if x["key"] == "AAL101-2020-01-10")
+        e = next(x for x in log["flights"]
+                 if x["key"] == flights.owned_id("AAL101-2020-01-10", self.olive_user["id"]))
         self.assertEqual(e["snapshot"]["scheduled_departure"], "2020-01-11T00:00:00Z")
         self.assertEqual(e["status"], "arrived")
         self.assertEqual(e["minutes"], 495)

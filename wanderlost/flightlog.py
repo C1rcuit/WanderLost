@@ -115,6 +115,7 @@ def _blank(key):
         "trip": None, "also_on": [], "tracked_id": None, "manual": False,
         "snapshot": None, "status": None, "last_checked": None, "lookup_error": None,
         "checks": 0, "miles": None, "minutes": None,
+        "source": None, "superseded_by": None,
     }
 
 
@@ -155,6 +156,8 @@ def _attach(e, rec):
     e["last_checked"] = rec.get("last_checked")
     e["lookup_error"] = rec.get("lookup_error")
     e["checks"] = len(rec.get("history") or [])
+    e["source"] = rec.get("source")
+    e["superseded_by"] = rec.get("superseded_by")
     if snap:
         # The live record is the truth about where the flight goes.
         e["origin"] = snap.get("origin") or e["origin"]
@@ -176,12 +179,22 @@ def _measure(e):
     e["minutes"] = minutes if minutes is not None and 0 < minutes < 24 * 60 else None
 
 
-def gather(store, fstore, can_see=None, can_see_record=None):
+def gather(store, fstore, can_see=None, can_see_record=None, viewer=None):
     """Every flight visible to the caller: trip flight records (all trips
     the caller may open) merged with tracked records by identity
     (IDENT-DATE, as in E1), plus tracked flights not on a trip that
-    can_see_record(rec) allows (the caller's own hand-added flights). A
-    flight booked on two trips appears once, with the second trip in also_on."""
+    can_see_record(rec) allows (the caller's own hand-added and imported
+    flights). A flight booked on two trips appears once, with the second
+    trip in also_on.
+
+    Audit M1: a shared record is folded into a trip flight only when it is
+    trusted for the viewer (flights.trusted_for: AeroAPI wrote it, it is a
+    trip sync record, or it is the viewer's own). Per-owner records
+    (flights.is_owned) are never folded into a trip flight: each is its own
+    entry for the accounts can_see_record allows, hidden when the viewer
+    already sees that flight (on a trip, or as a shared record), and shown
+    with the shared record's live data once AeroAPI has filled that one
+    (flights.superseding)."""
     seen = can_see or (lambda slug: True)
     entries = {}
     for summary in store.list_trips():
@@ -189,7 +202,7 @@ def gather(store, fstore, can_see=None, can_see_record=None):
         if not slug or summary.get("error") or not seen(slug):
             continue
         try:
-            trip = store.load(slug)
+            trip = store.peek(slug)  # read only (O1)
         except Exception:
             continue
         summary = {"slug": slug, "name": trip.get("name") or summary.get("name")}
@@ -199,9 +212,16 @@ def gather(store, fstore, can_see=None, can_see_record=None):
                 entries[e["key"]]["also_on"].append(e["trip"])
             else:
                 entries[e["key"]] = e
-    for rec in fstore.list():
+    records = fstore.list()
+    by_id = {r["id"]: r for r in records}
+    owned = []
+    for rec in records:
+        if flights.is_owned(rec):
+            owned.append(rec)
+            continue
         if rec["id"] in entries:
-            _attach(entries[rec["id"]], rec)
+            if flights.trusted_for(rec, viewer):
+                _attach(entries[rec["id"]], rec)
             continue
         # can_see_record (the server's flight_visible) carries the trip rule
         # itself, and also covers an imported record whose trip is not here.
@@ -212,6 +232,18 @@ def gather(store, fstore, can_see=None, can_see_record=None):
             continue
         e = _blank(rec["id"])
         _attach(e, rec)
+        entries[rec["id"]] = e
+    for rec in owned:
+        if can_see_record is not None:
+            if not can_see_record(rec):
+                continue
+        elif viewer is not None and rec.get("owner") != viewer:
+            continue
+        base = flights.base_id(rec["id"])
+        if base in entries:
+            continue   # the trip's flight (or the shared record) stays the source
+        e = _blank(rec["id"])
+        _attach(e, flights.superseding(rec, by_id.get(base)))
         entries[rec["id"]] = e
     out = list(entries.values())
     for e in out:
@@ -412,7 +444,9 @@ def detail(entries, fstore, key):
     e = next((x for x in entries if x["key"] == key), None)
     if e is None:
         return None
-    rec = fstore.get(e["tracked_id"]) if e["tracked_id"] else None
+    # A superseded per-owner flight shows the shared record's event log,
+    # as it shows that record's snapshot.
+    rec = fstore.get(e["superseded_by"] or e["tracked_id"]) if e["tracked_id"] else None
     same_flight = [x for x in entries if e["ident"] and x["ident"] == e["ident"]]
     same_route = [x for x in entries if e["origin"] and x["origin"] == e["origin"]
                   and x["destination"] == e["destination"]]

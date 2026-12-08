@@ -8,7 +8,7 @@
  *
  * On `changed` the trip is refetched (changes arriving together share one
  * fetch) and redrawn, and each record that really differs gets a short
- * "Emily changed this · just now" marker with the list's flash. A record
+ * "Grace changed this · just now" marker with the list's flash. A record
  * open in an editor here is left alone: its form gets a notice instead,
  * and the trip is refetched once that form closes. Markers are kept by
  * record id and re-applied after every redraw, so a repeated event or a

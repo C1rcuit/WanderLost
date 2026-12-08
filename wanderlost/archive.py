@@ -37,6 +37,7 @@ import shutil
 import stat
 import zipfile
 
+from . import flights as _flights
 from .store import FORMAT_NAME, FORMAT_VERSION, SLUG_RE, STORED_FILE_RE, StoreError, iter_objects, normalise, slugify
 
 TRIP_FOLDERS = ("images", "attachments")
@@ -472,13 +473,27 @@ def check_flight_record(raw, stem):
     return rec
 
 
-def import_flights(fstore, zip_path, owner, max_total):
-    """Add the records of the flights export at zip_path to fstore, owned
-    by `owner`. Returns {"added", "skipped", "rejected", "ignored",
-    "added_ids"}: skipped are ids already in the store (never replaced),
-    rejected are record files that are not valid records, ignored are
-    entries that are not record files at all. Raises StoreError (4xx) for
-    a bad archive, before anything is written."""
+def import_flights(fstore, zip_path, owner, max_total, is_known=None):
+    """Add the records of the flights export at zip_path to fstore as
+    `owner`'s own records (audit M1, 2026-12-07). Each lands at its
+    per-owner id (flights.owned_id), never at a flight's shared id, with
+    its trip link and any AeroAPI marker dropped, `owner` set and
+    `source: "import"`: its snapshot shows only to the importer and can
+    never stand in for anyone's trip flight.
+
+    A record is a duplicate, and is not written, when the importer already
+    has that flight: a per-owner record of theirs, or a flight
+    is_known(IDENT-DATE) reports (one they can already see). A flight that
+    only another account tracks is NOT reported as a duplicate (that would
+    tell one account about another's travel, audit L2): it is imported.
+
+    Returns {"added", "skipped", "rejected", "ignored", "records",
+    "added_ids"}: skipped counts the duplicates (never replaced; the
+    existing record is left byte for byte), records lists
+    {"id", "ident", "date", "outcome": "imported" | "duplicate"} per valid
+    record, rejected are record files that are not valid records, ignored
+    are entries that are not record files at all. Raises StoreError (4xx)
+    for a bad archive, before anything is written."""
     try:
         zf = zipfile.ZipFile(zip_path)
     except (zipfile.BadZipFile, OSError):
@@ -533,17 +548,29 @@ def import_flights(fstore, zip_path, owner, max_total):
 
     if valid and shutil.disk_usage(fstore.dir).free - declared < 512 * 1048576:
         _fail("not enough free disk space to import this archive safely", 507)
-    added_ids, skipped = [], 0
+    added_ids, skipped, outcomes = [], 0, []
     try:
         for rec in valid:
+            base = _flights.base_id(rec["id"])
+            rec["id"] = _flights.owned_id(base, owner)
             rec["owner"] = owner
-            if fstore.create(rec):   # under the store's lock: never replaces any file
+            rec["source"] = "import"
+            rec["trip"] = None            # only a trip sync links a record to a trip
+            rec.pop("aeroapi_at", None)   # only a real lookup marks AeroAPI data
+            rec.pop("superseded_by", None)
+            known = is_known is not None and is_known(base)
+            # create(): under the store's lock, never replaces any file.
+            if not known and fstore.create(rec):
                 added_ids.append(rec["id"])
+                outcome = "imported"
             else:
                 skipped += 1
+                outcome = "duplicate"
+            outcomes.append({"id": base, "ident": rec.get("ident"), "date": rec.get("date"),
+                             "outcome": outcome})
     except BaseException:
         for fid in added_ids:   # a disk error part way: take back what this import wrote
             fstore.delete(fid)
         raise
     return {"added": len(added_ids), "skipped": skipped, "rejected": rejected,
-            "ignored": ignored, "added_ids": added_ids}
+            "ignored": ignored, "records": outcomes, "added_ids": added_ids}

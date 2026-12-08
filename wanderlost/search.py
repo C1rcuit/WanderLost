@@ -1,8 +1,8 @@
 """Global search across every trip (GET /api/search?q=).
 
-Data volumes are small, so there is no index: each search reads every
-DATA_DIR/trips/<slug>/trip.json through the store (the same normalised load
-as everything else) and scans it. Matching is a case-insensitive substring
+Data volumes are small, so there is no index: each search scans every
+DATA_DIR/trips/<slug>/trip.json through the store's parse cache (the same
+normalised trip as everything else, reparsed only when the file changed). Matching is a case-insensitive substring
 test that also ignores accents ("zurich" finds "Zürich"). The query's runs of
 whitespace count as one space.
 
@@ -57,6 +57,13 @@ def find_in(text, needle):
     already collapsed, see field_text), in `text`'s own indices, or None."""
     if not text:
         return None
+    if text.isascii():
+        # Fast path (O5): for ASCII, fold() is exactly lower() and maps each
+        # character to itself (NFKD changes nothing, casefold == lower, no
+        # combining marks), so indices need no map. A needle that folds to
+        # non-ASCII cannot occur in ASCII text, and find() says so.
+        pos = text.lower().find(needle)
+        return None if pos < 0 else (pos, pos + len(needle))
     folded, index = fold(text)
     pos = folded.find(needle)
     if pos < 0:
@@ -89,14 +96,26 @@ def field_text(obj, field):
     return " ".join(v.split()) if isinstance(v, str) else ""
 
 
-def match_object(obj, kind, needle):
-    """The hit for one object, or None: {field, fields, snippet, match}."""
+def match_object(obj, kind, needle, count_only=False):
+    """The hit for one object, or None: {field, fields, snippet, match}.
+    count_only: True at the first matching field instead (no snippet)."""
     fields, first = [], None
+    words = needle.split(" ")
     for field in FIELDS[kind]:
+        v = obj.get(field)
+        if isinstance(v, str) and v.isascii():
+            # Prefilter (O5): a hit in the whitespace-collapsed text needs
+            # every word of the needle in the raw text, so most fields are
+            # ruled out without building field_text.
+            low = v.lower()
+            if not all(w in low for w in words):
+                continue
         text = field_text(obj, field)
         span = find_in(text, needle)
         if span is None:
             continue
+        if count_only:
+            return True
         fields.append(field)
         if first is None:
             first = (field, text, span)
@@ -121,11 +140,18 @@ def object_title(kind, obj):
     return obj.get("title") or obj.get("kind") or "Reservation"
 
 
-def search_trip(trip, needle):
-    """Every hit in one trip, in page order."""
+def search_trip(trip, needle, full=None):
+    """Every hit in one trip, in page order. With `full` given, only the
+    first `full` hits are built; each later one is counted as a None
+    placeholder (O5: the answer returns at most MAX_HITS hits but counts
+    them all, so snippets past the limit were built for nothing)."""
     hits = []
 
     def add(kind, obj, day=None, day_index=None, entry=False):
+        if full is not None and len(hits) >= full:
+            if match_object(obj, kind, needle, count_only=True):
+                hits.append(None)
+            return
         m = match_object(obj, kind, needle)
         if m is None:
             return
@@ -174,16 +200,16 @@ def search(store, q, limit=MAX_HITS, allowed=None):
         if allowed is not None and not allowed(slug):
             continue
         try:
-            trips.append(store.load(slug))
+            trips.append(store.peek(slug))  # read only (O1)
         except StoreError:
             skipped.append(slug)  # unreadable trip.json: the trips list already flags it
     trips.sort(key=lambda t: (t.get("start_date") or "9999", (t.get("name") or "").lower()))
     for trip in trips:
-        hits = search_trip(trip, needle)
+        room = limit - sum(len(g["hits"]) for g in groups)
+        hits = search_trip(trip, needle, full=max(room, 0))
         if not hits:
             continue
         total += len(hits)
-        room = limit - sum(len(g["hits"]) for g in groups)
         if room <= 0:
             continue
         groups.append({"slug": trip["slug"], "name": trip.get("name") or trip["slug"],

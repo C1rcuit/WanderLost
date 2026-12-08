@@ -39,7 +39,7 @@ export function focusWords(focus, trip) {
   return 'viewing this trip';
 }
 
-/** Up to two initials: "Emily Example" → "EE", "ada" → "AD", "" → "?". */
+/** Up to two initials: "Grace Example" → "GE", "ada" → "AD", "" → "?". */
 export function initials(name) {
   const words = String(name || '').trim().split(/[\s._-]+/).filter(Boolean);
   if (!words.length) return '?';
@@ -66,7 +66,7 @@ export function ago(ts, now) {
   return Math.round(min / 60) + ' h ago';
 }
 
-/** The marker on a record changed elsewhere: "Emily changed this · just now"
+/** The marker on a record changed elsewhere: "Grace changed this · just now"
  *  ("You …" for the same account in another tab or device). */
 export function markerText(change, meId, now) {
   const who = change.user_id && change.user_id === meId ? 'You' : (change.display_name || 'Someone');
