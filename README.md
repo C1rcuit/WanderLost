@@ -2,7 +2,7 @@
 
 > "Not all those who wander are lost"
 
-WanderLost is a self-hosted trip planner for your own trips and bookings and nothing else. It
+WanderLost is a self-hosted trip planner for your own trips and bookings. It
 gives you an itinerary by day, a map of every stop, flights with live status, reservations,
 documents, a checklist, a budget and photos. Every field can be edited in the browser, and
 several people can plan the same trip together. It is one small Python server using only the
