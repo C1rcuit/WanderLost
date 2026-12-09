@@ -608,7 +608,7 @@ class TwoFactorTests(AccountsBase):
     def enroll(self):
         session = self.offered()
         body, secret, token, jar = self.offer_page(session)
-        self.assertIn(b"otpauth://totp/Wanderlost:fictional-grace?", body)
+        self.assertIn(b"otpauth://totp/WanderLost:fictional-grace?", body)
         code, t = two_factor_code(self.srv, self.grace_id, secret)
         s, _, r = self.post_code(jar, token, code, t, "/two-step")
         self.assertEqual((s, r.getheader("Location")), (303, "/"))

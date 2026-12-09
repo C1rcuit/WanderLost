@@ -10,7 +10,7 @@ Optional and off unless both environment variables are set:
 The key is sent only to that URL, as the "x-api-key" header, and never
 appears in an answer, a log line or an error message.
 
-Network discipline. Every other outgoing fetch in Wanderlost is HTTPS to a
+Network discipline. Every other outgoing fetch in WanderLost is HTTPS to a
 fixed list of public hosts (photos.py, places.py, fx.py). This module is the
 one exception, and only for the admin-configured URL: it may be plain HTTP
 and a private (LAN) address, because a self-hosted Immich usually is. The
@@ -244,7 +244,7 @@ class Client:
         return data, ctype
 
     def fetch_asset_bytes(self, asset_id, limit, mime=None):
-        """(bytes, ext, variant) of a photo Wanderlost can store: the
+        """(bytes, ext, variant) of a photo WanderLost can store: the
         original when it is a JPG or PNG within `limit` bytes, else Immich's
         JPEG preview (HEIC, RAW and oversized originals). `mime` is the
         asset's originalMimeType when known: another type skips the original

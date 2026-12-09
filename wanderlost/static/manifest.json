@@ -1,6 +1,6 @@
 {
-  "name": "Wanderlost",
-  "short_name": "Wanderlost",
+  "name": "WanderLost",
+  "short_name": "WanderLost",
   "description": "A self-hosted trip planner.",
   "id": "/",
   "start_url": "/",

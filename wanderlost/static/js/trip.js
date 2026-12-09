@@ -175,7 +175,7 @@ function renderTrip() {
   if (!Array.isArray(t.checklist)) t.checklist = [];
   if (!Array.isArray(t.expenses)) t.expenses = [];
   if (!Array.isArray(t.ideas)) t.ideas = [];
-  document.title = (t.name || 'Trip') + ' · Wanderlost';
+  document.title = (t.name || 'Trip') + ' · WanderLost';
   $('#crumb').textContent = t.name || '';
   const pane = $('.itinerary');
   if (!pane) return;

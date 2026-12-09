@@ -1,4 +1,4 @@
-/* Wanderlost web UI entry point. Native ES modules, no build step:
+/* WanderLost web UI entry point. Native ES modules, no build step:
  *   util.js   DOM + formatting helpers       state.js  state, API client, writes
  *   ui.js     dialogs, forms, uploads        dnd.js    drag-and-drop reordering
  *   media.js  photos, gallery, documents     map.js    map, basemaps, pins, divider

@@ -38,7 +38,7 @@ def rec_bytes(rec):
 
 
 class Instance(AccountsBase):
-    """One running Wanderlost with an admin and two accounts."""
+    """One running WanderLost with an admin and two accounts."""
 
     def runTest(self):  # pragma: no cover - a fixture, not a test case
         pass

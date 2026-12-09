@@ -80,8 +80,8 @@ class TotpVerifyTests(unittest.TestCase):
 
     def test_otpauth_uri(self):
         uri = totp.otpauth_uri("JBSWY3DPEHPK3PXP", "fictional-ada")
-        self.assertTrue(uri.startswith("otpauth://totp/Wanderlost:fictional-ada?"), uri)
-        for part in ("secret=JBSWY3DPEHPK3PXP", "issuer=Wanderlost", "digits=6", "period=30", "algorithm=SHA1"):
+        self.assertTrue(uri.startswith("otpauth://totp/WanderLost:fictional-ada?"), uri)
+        for part in ("secret=JBSWY3DPEHPK3PXP", "issuer=WanderLost", "digits=6", "period=30", "algorithm=SHA1"):
             self.assertIn(part, uri)
 
 

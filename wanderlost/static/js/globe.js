@@ -16,7 +16,7 @@
 import { el, svgIcon, assetUrl } from './util.js';
 import { basemapList } from './basemaps.js';
 import * as logic from './globelogic.js';
-import { fitZoom, rasterSource, rasterStyle, shouldSpin, SPIN_DEG_PER_FRAME } from './globelogic.js';
+import { fitZoom, openZoom, rasterSource, rasterStyle, shouldSpin, SPIN_DEG_PER_FRAME } from './globelogic.js';
 
 /** The pure helpers, for the pages that load this module on demand. */
 export { logic };
@@ -79,8 +79,13 @@ const GLOBE_GLYPH = [['circle', { cx: 12, cy: 12, r: 9 }], ['path', { d: 'M3 12h
  *    mode       'home' (spins while idle) or 'flights' (never spins)
  *    spin       false keeps even Home still (Home on a trip faces the trip)
  *    view       { center: [lng, lat], zoom } to open on
+ *    padding    optional: () => {left, right, top, bottom}, the part of the
+ *               map the camera keeps clear (a panel over it); the opening
+ *               centre sits in the middle of the rest
  *    locate     optional: a click handler for a locate button
- *  The view's zoom is lowered where the whole globe would not fit (phones).
+ *    fillDesktop  true: on a desktop open with the globe filling the visible
+ *               area (Home); otherwise view.zoom, as on a phone
+ *  The opening zoom is lowered where the whole globe would not fit (phones).
  *  Resolves to a handle: { map, lib, ready (a promise: style loaded),
  *  setBasemap(name), stopSpin(), remove() }. Rejects when the globe cannot
  *  be drawn (no WebGL 2, MapLibre not loaded, the map would not start). */
@@ -90,11 +95,14 @@ export async function openGlobe(node, opts) {
   const sources = Object.fromEntries(basemapList(opts.config).map((b) => [b.name, b]));
   let current = sources[opts.basemap] ? opts.basemap : Object.keys(sources)[0];
   let projection = 'globe';
+  const pad = opts.padding ? opts.padding() : null;
   const map = new maplibregl.Map({
     container: node,
     style: rasterStyle(sources[current], projection),
     center: opts.view.center,
-    zoom: fitZoom(node.clientWidth, node.clientHeight, opts.view.zoom, opts.view.center[1]),
+    zoom: opts.fillDesktop
+      ? openZoom(node.clientWidth, node.clientHeight, opts.view.zoom, opts.view.center[1], pad)
+      : fitZoom(node.clientWidth, node.clientHeight, opts.view.zoom, opts.view.center[1]),
     attributionControl: { compact: true },
     refreshExpiredTiles: false,   // tiles as <img>: see the header
     dragRotate: false,
@@ -102,6 +110,9 @@ export async function openGlobe(node, opts) {
     touchPitch: false,
   });
   map.touchZoomRotate.disableRotation();
+  // The opening centre in the middle of the visible part (padding is the
+  // camera's own: later easeTo calls pass theirs).
+  if (pad) map.jumpTo({ center: opts.view.center, padding: pad });
   const ready = new Promise((resolve) => { if (map.isStyleLoaded()) resolve(); else map.once('load', resolve); });
 
   // -- spin: Home only, while idle; the first touch, drag or wheel stops it for good.

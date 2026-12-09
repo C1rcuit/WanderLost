@@ -517,7 +517,7 @@ class UserStore:
             if not users:
                 raise StoreError(403, "no accounts exist yet: create the first admin at /setup")
             if not USERNAME_RE.match(uname):
-                raise StoreError(409, "the provider's username is not a valid Wanderlost username; "
+                raise StoreError(409, "the provider's username is not a valid WanderLost username; "
                                       "an admin can create the account (with this e-mail) instead")
             if any(u["username"] == uname for u in users):
                 raise StoreError(409, "that username is taken")

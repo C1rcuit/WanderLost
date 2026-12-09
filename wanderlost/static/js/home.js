@@ -342,7 +342,7 @@ function drawHomeMap(trips) {
       const cur = now && now.trip;
       const focus = cur ? G.logic.tripFocus(pinPoints([cur])) : null;
       return G.openGlobe(node, {
-        config: state.config, basemap: homeBasemap(), mode: 'home', spin: !focus,
+        config: state.config, basemap: homeBasemap(), mode: 'home', spin: !focus, fillDesktop: true,
         view: focus ? { center: focus.center, zoom: G.logic.HOME_VIEW.zoom } : G.logic.HOME_VIEW,
         onBasemap: (name) => saveChoice(localStorage, CHOICE_KEY, name),
         locate: geoApi() ? () => startGeo('center') : null,
@@ -557,7 +557,7 @@ export async function showHome() {
   teardownHome();
   state.trip = null; state.slug = null;
   $('#crumb').textContent = '';
-  document.title = 'Wanderlost — Home';
+  document.title = 'WanderLost — Home';
   const app = $('#app');
   app.className = 'page';
   fill(app, el('p', { class: 'muted pad' }, 'Loading…'));

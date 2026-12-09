@@ -1,4 +1,4 @@
-/* Wanderlost service worker, served at /sw.js (scope: the whole app).
+/* WanderLost service worker, served at /sw.js (scope: the whole app).
  *
  * The server fills in CACHE (a digest of every static file) and PRECACHE
  * (the app SHELL only: "/", app.css, boot.js, the icons and the start

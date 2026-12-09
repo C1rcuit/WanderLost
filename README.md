@@ -2,7 +2,7 @@
 
 > "Not all those who wander are lost"
 
-Wanderlost is a self-hosted trip planner for your own trips and bookings and nothing else. It
+WanderLost is a self-hosted trip planner for your own trips and bookings and nothing else. It
 gives you an itinerary by day, a map of every stop, flights with live status, reservations,
 documents, a checklist, a budget and photos. Every field can be edited in the browser, and
 several people can plan the same trip together. It is one small Python server using only the
@@ -10,8 +10,8 @@ standard library, with no build step, no database and no hosted services. All da
 JSON files in one directory you choose, so it is easy to back up, read and edit by hand. It has
 no ads, no recommendations and no "explore" feed.
 
-> **📘 Looking for the details?** This README covers what Wanderlost does and how to run it.
-> Everything else lives in **[TECHNICAL.md](TECHNICAL.md)**: the security model, every
+> **📘 Looking for the details?** This README covers what WanderLost does and how to run it.
+> Everything else lives in **[the technical reference](docs/INDEX.md)**: the security model, every
 > configuration variable, the data formats, the full HTTP API, the background jobs, the
 > internals and the tests.
 
@@ -35,18 +35,18 @@ no ads, no recommendations and no "explore" feed.
   into bubbles, and you can filter by category, status, day or tag. There are five basemaps
   (streets, topographic, satellite, light, dark) and none needs a key. On phones the map and the
   list can swap places or split the screen.
-  [Map details →](TECHNICAL.md#map)
+  [Map details →](docs/features.md#map)
 - **Places, found when you ask.** Search for a place by name or address (OpenStreetMap by
   default, Google if you add a key) and the editor fills in the address and coordinates. It can
   also pull a description from Wikipedia and warn you about a likely duplicate.
-  [Place search →](TECHNICAL.md#place-search-and-descriptions)
+  [Place search →](docs/online-services.md#place-search-and-descriptions)
 - **Ideas, ratings and tags.** Keep undecided places in an Ideas list and drag them onto a day
   later. Rate and tag entries, and search across every trip from the top bar.
 - **Reservations and documents.** Each trip holds its bookings with confirmation numbers, dates
   and costs, plus uploaded tickets and documents (JPG, PNG, PDF, TXT) that preview in the app.
 - **Home and Trips.** *Home* puts every trip on a 3D globe with what's coming up. *Trips* lists
   them as cover cards under a stats strip (countries, days on the road, next departure, money
-  spent). [Home, Trips and Flights →](TECHNICAL.md#home-trips-and-flights)
+  spent). [Home, Trips and Flights →](docs/features.md#home-trips-and-flights)
 
 ### Flight tracking
 
@@ -62,14 +62,14 @@ no ads, no recommendations and no "explore" feed.
   flights per year, top aircraft, favourite destinations), with on-time figures taken only from
   what the app itself tracked. You can export and import the history as a ZIP.
 
-[Flight tracking details →](TECHNICAL.md#flight-tracking)
+[Flight tracking details →](docs/flights.md#flight-tracking)
 
 ### User management and sharing
 
 - **Accounts.** Sign-in turns on with the first admin account. An admin creates each account and
   hands over a one-time setup link (there is no public sign-up). Admins can turn on a second
   step with an authenticator app (TOTP) for chosen accounts; it is off by default.
-  [Details →](TECHNICAL.md#authentication-settings)
+  [Details →](docs/auth.md#authentication-settings)
 - **Single sign-on.** Optionally, sign in through your own OpenID Connect provider (tested with
   Authelia). Password sign-in is then limited to your local network (an admin setting, on by
   default).
@@ -84,16 +84,16 @@ no ads, no recommendations and no "explore" feed.
 - **Admin tools.** An admin panel shows sign-ins, an audit log, outbound service calls, health
   and errors. Deleted trips wait 30 days in a trash before they are erased.
 
-[Accounts, sign-in and security →](TECHNICAL.md#accounts-sign-in-and-security) ·
-[Collaboration →](TECHNICAL.md#collaboration-presence-live-updates-and-concurrent-edits) ·
-[Share links →](TECHNICAL.md#share-links)
+[Accounts, sign-in and security →](docs/auth.md#accounts-sign-in-and-security) ·
+[Collaboration →](docs/collaboration.md#collaboration-presence-live-updates-and-concurrent-edits) ·
+[Share links →](docs/share-links.md#share-links)
 
 ### And more
 
-- **Checklist and budget:** a to-do list per trip, and expenses with per-currency totals plus a combined total at ECB rates ([details](TECHNICAL.md#checklist-and-budget)).
-- **Photos:** uploads, an automatic cover, place photos from Wikimedia and an optional Immich picker ([details](TECHNICAL.md#online-services)).
-- **Live location:** while a trip is under way, Home shows where you are and gives directions to the next stop ([details](TECHNICAL.md#home-trips-and-flights)).
-- **Backup and export:** per-trip ZIP export and import, a calendar file (.ics) and a one-click full backup ([details](TECHNICAL.md#export-import-and-backup)).
+- **Checklist and budget:** a to-do list per trip, and expenses with per-currency totals plus a combined total at ECB rates ([details](docs/features.md#checklist-and-budget)).
+- **Photos:** uploads, an automatic cover, place photos from Wikimedia and an optional Immich picker ([details](docs/online-services.md#online-services)).
+- **Live location:** while a trip is under way, Home shows where you are and gives directions to the next stop ([details](docs/features.md#home-trips-and-flights)).
+- **Backup and export:** per-trip ZIP export and import, a calendar file (.ics) and a one-click full backup ([details](docs/export-import.md#export-import-and-backup)).
 
 It also installs as an app (PWA) and opens offline, offers light and dark themes, and has a
 built-in scheduler that keeps exchange rates, photos and flights current without cron.
@@ -124,7 +124,7 @@ in open ocean) in the light theme, signed in as a demo account.
 
 - **Python 3.9 or newer**, with nothing else to install, or **Docker** with Compose.
 - A directory for the data. Plan to back it up.
-- For anything beyond your own LAN, a **TLS reverse proxy** (Caddy, nginx) in front. Wanderlost
+- For anything beyond your own LAN, a **TLS reverse proxy** (Caddy, nginx) in front. WanderLost
   itself speaks plain HTTP.
 - Optional keys: FlightAware AeroAPI (live flight status), Google Maps Platform (Google place
   search and photos instead of OpenStreetMap and Wikimedia), and an Immich server and API key.
@@ -168,7 +168,7 @@ Settings go in `~/.config/wanderlost/env`, one `NAME=value` per line, with `chmo
 reads that file if it exists, and secrets belong there, not in the unit. The unit restarts the
 server if it fails, and the background jobs run inside it, so nothing else needs scheduling. If
 your data folder predates the unit's private umask, run `chmod -R go-rwx` on it once.
-[Unit hardening details →](TECHNICAL.md#deployment-details)
+[Unit hardening details →](docs/deployment.md#deployment-details)
 
 ### Run with Docker
 
@@ -193,7 +193,7 @@ docker compose run --rm wanderlost python -m wanderlost --sample
 ### Essential configuration
 
 All settings are environment variables. The full table, with defaults and every edge case, is in
-[TECHNICAL.md → Configuration reference](TECHNICAL.md#configuration-reference).
+[Technical reference → Configuration reference](docs/configuration.md#configuration-reference).
 
 | Variable | Purpose |
 |---|---|
@@ -219,11 +219,11 @@ All settings are environment variables. The full table, with defaults and every 
 
 More variables cover connection limits, proxy handling and quiet logging, and Docker adds
 `WANDERLOST_PORT`, `WANDERLOST_UID`, `WANDERLOST_GID` and `TZ`. All of them are in the
-[configuration reference](TECHNICAL.md#configuration-reference).
+[configuration reference](docs/configuration.md#configuration-reference).
 
 ### First-run setup
 
-Wanderlost **fails closed**: with no accounts it answers every request with 503, unless
+WanderLost **fails closed**: with no accounts it answers every request with 503, unless
 first-run setup is armed.
 
 1. Start a new install with an **empty** data folder and `WANDERLOST_INITIAL_SETUP=on`.
@@ -238,11 +238,11 @@ first-run setup is armed.
 
 Lost every admin? Recovery is done on the host, never through the web: restore `users.json` from
 a backup, or re-arm setup with `touch "$DATA_DIR/initial-setup.arm"`.
-[Details →](TECHNICAL.md#first-run-and-the-fail-closed-gate)
+[Details →](docs/auth.md#first-run-and-the-fail-closed-gate)
 
 ### Before exposing it
 
-- Put a TLS reverse proxy in front, and bind or firewall Wanderlost's port so the proxy is the
+- Put a TLS reverse proxy in front, and bind or firewall WanderLost's port so the proxy is the
   only way in from outside.
 - Make the proxy send `X-Forwarded-For` and `X-Forwarded-Proto`, not buffer
   `text/event-stream` (the live updates), and not log full `/s/…` share-link URLs.
@@ -251,8 +251,8 @@ a backup, or re-arm setup with `touch "$DATA_DIR/initial-setup.arm"`.
 - Back up `DATA_DIR`, by copying it or with *Settings → Data → Download full backup*. A full
   backup contains password hashes, so keep it private.
 
-See [Deployment details](TECHNICAL.md#deployment-details) and
-[Password sign-in only on the local network](TECHNICAL.md#password-sign-in-only-on-the-local-network).
+See [Deployment details](docs/deployment.md#deployment-details) and
+[Password sign-in only on the local network](docs/auth.md#password-sign-in-only-on-the-local-network).
 
 ### Tests
 
@@ -260,11 +260,11 @@ See [Deployment details](TECHNICAL.md#deployment-details) and
 python3 -m unittest discover tests
 ```
 
-See [Development and tests](TECHNICAL.md#development-and-tests).
+See [Development and tests](docs/development.md#development-and-tests).
 
 ## AI disclosure & disclaimer
 
-Wanderlost is a personal project, and it is built entirely by AI. Every line of code, tests,
+WanderLost is a personal project, and it is built entirely by AI. Every line of code, tests,
 and documentation in this repository was generated by AI; no human has written code for this
 product. A human (the owner) directs the work, specifies the features, and uses the result,
 but has not authored the code or reviewed it line by line.

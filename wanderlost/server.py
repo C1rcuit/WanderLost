@@ -1,4 +1,4 @@
-"""Wanderlost HTTP server: JSON API, uploads, stored files and the web UI.
+"""WanderLost HTTP server: JSON API, uploads, stored files and the web UI.
 
 Standard library only. Configuration comes from the environment:
 
@@ -110,6 +110,10 @@ def static_tree():
         if a is None:
             a = _ASSETS[STATIC_DIR] = assets.Assets(STATIC_DIR)
     return a.current()
+
+# DELETE /api/flights/<id> on the shared record of a flight a trip carries
+# (409), and the Flights list's guidance for such a flight.
+TRIP_FLIGHT_REMOVE_MESSAGE = "this flight is part of a trip: remove the flight from the trip to remove it here"
 
 DEFAULT_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 DEFAULT_TILE_ATTRIBUTION = "&copy; OpenStreetMap contributors"
@@ -228,7 +232,7 @@ def tile_origin(url):
 PAGE_HEAD = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Wanderlost — %(title)s</title>
+<title>WanderLost — %(title)s</title>
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="/static/favicon-32.png" type="image/png" sizes="32x32">
 <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
@@ -237,14 +241,14 @@ PAGE_HEAD = """<!doctype html>
 """
 
 FORM_PAGE = PAGE_HEAD + """<body class="login-page"><form class="login-card" method="post" action="%(action)s">
-<h1>Wanderlost</h1>%(message)s%(top)s
+<h1>WanderLost</h1>%(message)s%(top)s
 <input type="hidden" name="form_token" value="%(form_token)s">
 %(fields)s
 <button type="submit" class="btn%(button_class)s">%(button)s</button>%(foot)s</form></body></html>"""
 
 # The sign-in page for a request that may not use a password (OIDC only).
 LINK_PAGE = PAGE_HEAD + """<body class="login-page"><div class="login-card">
-<h1>Wanderlost</h1>%(message)s%(top)s%(foot)s</div></body></html>"""
+<h1>WanderLost</h1>%(message)s%(top)s%(foot)s</div></body></html>"""
 
 OIDC_BUTTON = """<a class="btn primary oidc-signin" href="/oidc/start">Sign in with Authelia</a>"""
 PASSWORD_DIVIDER = """<p class="small muted login-divider">Or, on the home network, sign in with a password:</p>"""
@@ -438,7 +442,7 @@ class App:
     def display_name(self, uid):
         """A name for the person (or job) behind an activity line."""
         if uid == "_job":
-            return "Wanderlost"
+            return "WanderLost"
         p = self.principal_for(uid)
         if p is None:
             return "Someone"
@@ -1045,7 +1049,7 @@ class Handler(BaseHTTPRequestHandler):
         recovery steps (never a web action)."""
         self.close_connection = True  # the body, if any, is not read
         local = self.is_local()
-        generic = "Wanderlost is temporarily unavailable."
+        generic = "WanderLost is temporarily unavailable."
         detail = (setupgate.REASONS.get(reason, "") + "\n\n" + setupgate.RECOVERY) if local else ""
         h = {"Cache-Control": "no-store"}
         if path.startswith("/api/") or path.startswith("/files/"):
@@ -1961,11 +1965,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise StoreError(405, "method not allowed")
             return self.import_flights(fstore)
         if len(parts) == 1 and method == "DELETE":
-            self.require_admin()
-            if not fstore.delete(parts[0]):
-                raise StoreError(404, "no such tracked flight")
-            self.audit("flight-delete", parts[0])
-            return self.send_json(200, {"ok": True})
+            return self.delete_flight(fstore, parts[0])
         if len(parts) == 2 and parts[1] == "refresh" and method == "POST":
             self.require_admin()
             rec = fstore.get(parts[0])
@@ -1976,6 +1976,14 @@ class Handler(BaseHTTPRequestHandler):
             provider = flights.FlightAwareProvider(app.config.flightaware_key)
             used, msg = flights.refresh_record(fstore, provider, rec, now)
             return self.send_json(200, {"flight": fstore.get(parts[0]), "message": msg, "lookups": used})
+        if len(parts) == 2 and parts[1] == "travelers":
+            if method != "POST":
+                raise StoreError(405, "method not allowed")
+            return self.update_flight_travelers(fstore, parts[0])
+        if len(parts) == 2 and parts[1] == "confirmation":
+            if method != "POST":
+                raise StoreError(405, "method not allowed")
+            return self.update_flight_confirmation(fstore, parts[0])
         raise StoreError(404, "not found")
 
     def flight_visible(self, rec):
@@ -2011,7 +2019,158 @@ class Handler(BaseHTTPRequestHandler):
                 base = flights.base_id(r["id"])
                 if base not in listed:
                     out.append(flights.superseding(r, by_id.get(base)))
-        return out
+        return [dict(r, travelers=list(r.get("travelers") or []),
+                     confirmation=r.get("confirmation") if isinstance(r.get("confirmation"), str) else "")
+                for r in out]
+
+    def _flight_owner_id(self, rec):
+        if rec.get("owner"):
+            return rec["owner"]
+        slug = (rec.get("trip") or {}).get("slug")
+        if slug:
+            try:
+                meta, _ = self.app.store.load_meta(slug)
+            except StoreError:
+                return None
+            return meta["owner_id"] or self.app.users.first_admin_id()
+        return None
+
+    def _is_flight_owner(self, rec):
+        if self.principal.is_admin:
+            return True
+        owner_id = self._flight_owner_id(rec)
+        return owner_id is not None and self.principal.id == owner_id
+
+    def _can_user_see_flight(self, rec, uid):
+        owner_id = self._flight_owner_id(rec)
+        if owner_id is not None and uid == owner_id:
+            return True
+        if self.principal.is_admin and uid == self.principal.id:
+            return True
+        u = self.app.users.get(uid)
+        if not u or u.get("disabled"):
+            return False
+        if u.get("is_admin"):
+            return True
+        if rec.get("owner"):
+            return uid == rec["owner"]
+        slug = (rec.get("trip") or {}).get("slug")
+        if slug:
+            try:
+                meta, _ = self.app.store.load_meta(slug)
+            except StoreError:
+                return False
+            trip_owner = meta["owner_id"] or self.app.users.first_admin_id()
+            return uid == trip_owner or uid in meta["acl"]
+        return True
+
+    def _traveler_candidates(self, rec):
+        return [
+            {"id": u["id"], "name": u.get("display_name") or u.get("username") or u["id"]}
+            for u in self.app.users.all()
+            if not u.get("disabled") and self._can_user_see_flight(rec, u["id"])
+        ]
+
+    def _flight_removal_refused(self, rec):
+        """Why the caller may not remove tracked flight `rec`, as a
+        StoreError, or None when they may. A record the caller cannot see
+        is a 404, exactly as for a missing one (audit M1/L2: another
+        account's flight is never confirmed to exist). One they see but do
+        not own (a trip collaborator on the trip's flight) is a 403. The
+        shared record of a flight that a trip still carries is a 409: the
+        trip is its source, the next read would register it again, and the
+        trip's own flight is what to remove. Admins may remove any record
+        (the earlier admin-only route; a shared one is re-registered)."""
+        if self.principal.is_admin:
+            return None
+        if not self.flight_visible(rec):
+            return StoreError(404, "no such tracked flight")
+        if not self._is_flight_owner(rec):
+            return StoreError(403, "only the flight's owner can remove it")
+        if not flights.is_owned(rec) and flights.on_a_trip(self.app.store, rec["id"]):
+            return StoreError(409, TRIP_FLIGHT_REMOVE_MESSAGE)
+        return None
+
+    def delete_flight(self, fstore, fid):
+        """DELETE /api/flights/<id>: remove a tracked flight record (see
+        _flight_removal_refused for who may). Nothing points at a record
+        (a trip flight names no tracked id; the Flights list and log look
+        records up by flight), so removing the file leaves no reference
+        behind. A watch pass that listed it skips it, and a lookup already
+        in flight does not write it back (FlightStore.update)."""
+        rec = fstore.get(fid)
+        if rec is None:
+            raise StoreError(404, "no such tracked flight")
+        refused = self._flight_removal_refused(rec)
+        if refused is not None:
+            raise refused
+        if not fstore.delete(fid):
+            raise StoreError(404, "no such tracked flight")
+        self.audit("flight-delete", fid)
+        return self.send_json(200, {"ok": True, "deleted": fid})
+
+    def update_flight_travelers(self, fstore, fid):
+        """POST /api/flights/<id>/travelers: replace the flight's travelers
+        list (owner) or update only the caller's own entry (non-owner)."""
+        rec = fstore.get(fid)
+        if rec is None or not self.flight_visible(rec):
+            raise StoreError(404, "no such tracked flight")
+        data = self.read_json()
+        if not isinstance(data, list):
+            raise StoreError(400, "travelers must be a JSON list")
+        normalized = []
+        for item in data:
+            try:
+                clean = flights.clean_traveler_fields(item)
+            except ValueError as e:
+                raise StoreError(400, str(e))
+            uid = clean["user"]
+            if uid is not None and not self._can_user_see_flight(rec, uid):
+                raise StoreError(400, "traveler user cannot see this flight")
+            normalized.append(clean)
+        with flights._LOCK:
+            rec = fstore.get(fid)
+            if rec is None or not self.flight_visible(rec):
+                raise StoreError(404, "no such tracked flight")
+            if not self._is_flight_owner(rec):
+                stored = [flights.clean_stored_traveler(x) for x in (rec.get("travelers") or [])]
+                if len(normalized) != len(stored):
+                    raise StoreError(403, "only the flight's owner can add or remove travelers")
+                for cur, new in zip(stored, normalized):
+                    if cur["user"] == self.principal.id:
+                        if new["user"] != self.principal.id:
+                            raise StoreError(403, "you can only change your own traveler details")
+                    elif new != cur:
+                        raise StoreError(403, "only the flight's owner can change other travelers")
+            rec["travelers"] = normalized
+            fstore.put(rec)
+        self.audit("flight-travelers", fid, {"count": len(normalized)})
+        return self.send_json(200, {"flight": rec, "travelers": normalized})
+
+    def update_flight_confirmation(self, fstore, fid):
+        """POST /api/flights/<id>/confirmation {"confirmation": str}: set or
+        ("" ) clear the flight's booking code. Owner only; a flight the
+        caller cannot see answers as an unknown one."""
+        rec = fstore.get(fid)
+        if rec is None or not self.flight_visible(rec):
+            raise StoreError(404, "no such tracked flight")
+        data = self.read_json()
+        if not isinstance(data, dict) or "confirmation" not in data:
+            raise StoreError(400, "confirmation must be a JSON object with a confirmation string")
+        try:
+            code = flights.clean_confirmation(data["confirmation"])
+        except ValueError as e:
+            raise StoreError(400, str(e))
+        with flights._LOCK:
+            rec = fstore.get(fid)
+            if rec is None or not self.flight_visible(rec):
+                raise StoreError(404, "no such tracked flight")
+            if not self._is_flight_owner(rec):
+                raise StoreError(403, "only the flight's owner can change its confirmation code")
+            rec["confirmation"] = code
+            fstore.put(rec)
+        self.audit("flight-confirmation", fid, {"set": bool(code)})
+        return self.send_json(200, {"flight": rec, "confirmation": code})
 
     def add_flight(self, fstore, now, stamp):
         """POST /api/flights: track a flight that is not on a trip, owned by
@@ -2113,6 +2272,20 @@ class Handler(BaseHTTPRequestHandler):
         flights.sync_from_trips(app.store, fstore, now=now.replace(microsecond=0).isoformat())
         entries = flightlog.gather(app.store, fstore, can_see=self.can_see,
                                   can_see_record=self.flight_visible, viewer=self.principal.id)
+        for e in entries:
+            if e["tracked_id"]:
+                rec = fstore.get(e["tracked_id"])
+                if rec is not None:
+                    e["is_owner"] = self._is_flight_owner(rec)
+                    # A trip's flight is removed from the trip, not here.
+                    e["can_remove"] = (not e["trip"] and e["key"] == rec["id"]
+                                       and self._flight_removal_refused(rec) is None)
+                    if e["is_owner"]:
+                        e["traveler_users"] = self._traveler_candidates(rec)
+                        if e["trip"] and not e["can_remove"]:
+                            # The detail view shows this guidance where Remove
+                            # would be (DELETE's 409).
+                            e["remove_note"] = TRIP_FLIGHT_REMOVE_MESSAGE
         configured = bool(app.config.flightaware_key)
         if parts == []:
             today = now.date().isoformat()
@@ -3686,7 +3859,7 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     config = Config()
     if "-h" in argv or "--help" in argv:
-        print(__doc__.strip().replace("Wanderlost HTTP server", "python3 -m wanderlost [--sample [--serve]]\n\nWanderlost HTTP server", 1))
+        print(__doc__.strip().replace("WanderLost HTTP server", "python3 -m wanderlost [--sample [--serve]]\n\nWanderLost HTTP server", 1))
         return 0
     # The fictional sample trip is the app's own, not the owner's data: a
     # folder that was fresh before seeding still counts as a first run.
@@ -3703,13 +3876,13 @@ def main(argv=None):
     try:
         httpd = make_server(config)
     except OSError as e:
-        print("Wanderlost could not start: %s\n(data dir: %s, port: %s)" % (
+        print("WanderLost could not start: %s\n(data dir: %s, port: %s)" % (
             e, os.path.abspath(config.data_dir), config.port), file=sys.stderr)
         return 1
     if fresh:
         httpd.app.setup.fresh_at_start = True
     host, port = httpd.server_address[:2]
-    print("Wanderlost %s serving http://%s:%d/  data: %s  password: %s  jobs: %s  immich: %s  oidc: %s" % (
+    print("WanderLost %s serving http://%s:%d/  data: %s  password: %s  jobs: %s  immich: %s  oidc: %s" % (
         __version__, host, port, httpd.app.store.root,
         "on" if config.password else "off", "on" if config.scheduler_on else "off",
         "on" if httpd.app.immich.configured else "off",

@@ -48,6 +48,7 @@ import {
   statusChip, fmtMinutes, fmtMiles, splitFlights, byYear, rowTimes, zonedParts, bookedParts,
   minutesBetween, delayText, flightLabel, isPast, EVENT_LABELS, eventSide, LATE,
   flightStatus, currentFlight, flightMinutes, sheetSide,
+  TRAVELER_CAPS, CONFIRMATION_CAP, ticketRail, flightProgress, cardStatusInfo, flightPhaseStates, flightStatTiles,
 } from './flightsclaudelogic.js';
 import { bottomSheet, isPhone } from './sheet.js';
 import { modal, form, pickFiles } from './ui.js';
@@ -58,16 +59,20 @@ const CHOICE_KEY = 'wl-flights-basemap';
 let detailMap = null;
 let globe = null;   // the list page's globe (a globe.js handle) while it is shown
 let sheet = null;   // the list page's phone sheet (a sheet.js handle)
+let detailSheet = null; // the detail view's mobile passenger sheet
 let sheetTick = 0;  // the card's and banner's countdowns
+let sheetCallbacks = {};
 // Bumped by every teardown (the router tears Flights down before any view):
 // a list load or globe still in flight when the user moves on draws nothing.
 let listSeq = 0;
 
 export function teardownFlightsClaude() {
   listSeq++;
+  sheetCallbacks = {};
   if (detailMap) { detailMap.remove(); detailMap = null; }
   if (globe) { globe.remove(); globe = null; }
   if (sheet) { sheet.destroy(); sheet = null; }
+  if (detailSheet) { detailSheet.destroy(); detailSheet = null; }
   clearInterval(sheetTick); sheetTick = 0;
 }
 
@@ -112,31 +117,378 @@ const hours = (m) => (m >= 600 ? Math.round(m / 60).toLocaleString('en-US') + ' 
 const located = (ap, c) => !!(ap[c] && typeof ap[c].lat === 'number' && typeof ap[c].lng === 'number');
 const onGlobe = (e, ap) => located(ap, e.origin) && located(ap, e.destination);
 
-/** One row of the list: the row itself picks the flight (frames its route
- *  on the globe); "Details" opens its page. */
-function flightRow(e, ap, picked) {
-  const t = rowTimes(e, (c) => (ap[c] || {}).tz);
+/* -- boarding-pass SVG route arc & passenger panel ------------------------ */
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function svgEl(tag, attrs) {
+  const n = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v != null && v !== false) n.setAttribute(k, String(v));
+  }
+  return n;
+}
+
+/** Slim SVG route arc, filled to `progress` (0..1), with a plane marker when
+ *  en route or animated in the detail hero (`opts.large`). */
+function routeArcSvg(progress, opts) {
+  const large = !!(opts && opts.large);
+  const w = large ? 320 : 180;
+  const h = large ? 66 : 32;
+  const x0 = 10, y0 = h - 8;
+  const cx = w / 2, cy = large ? 6 : 3;
+  const x1 = w - 10, y1 = h - 8;
+  const p = Math.max(0, Math.min(1, progress || 0));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const svg = svgEl('svg', {
+    class: 'cf-bp-arc-svg' + (large ? ' cf-bp-arc-large' : ''),
+    viewBox: '0 0 ' + w + ' ' + h,
+    'aria-hidden': 'true', focusable: 'false',
+  });
+  // Base dashed track
+  svg.append(svgEl('path', {
+    class: 'cf-arc-track',
+    d: 'M ' + x0 + ' ' + y0 + ' Q ' + cx + ' ' + cy + ' ' + x1 + ' ' + y1,
+  }));
+  // Endpoint dots
+  svg.append(svgEl('circle', { class: 'cf-arc-dot', cx: x0, cy: y0, r: large ? 3.5 : 2.5 }));
+  svg.append(svgEl('circle', { class: 'cf-arc-dot' + (p >= 1 ? ' is-done' : ''), cx: x1, cy: y1, r: large ? 3.5 : 2.5 }));
+  if (p > 0) {
+    const q0x = lerp(x0, cx, p), q0y = lerp(y0, cy, p);
+    const q1x = lerp(cx, x1, p), q1y = lerp(cy, y1, p);
+    const bx = lerp(q0x, q1x, p), by = lerp(q0y, q1y, p);
+    svg.append(svgEl('path', {
+      class: 'cf-arc-fill' + (p < 1 ? ' is-live' : ' is-done'),
+      d: 'M ' + x0 + ' ' + y0 + ' Q ' + q0x.toFixed(1) + ' ' + q0y.toFixed(1) + ' ' + bx.toFixed(1) + ' ' + by.toFixed(1),
+    }));
+    if (p < 1) {
+      const ang = Math.atan2(q1y - q0y, q1x - q0x) * 180 / Math.PI;
+      if (large) {
+        svg.append(svgEl('circle', { class: 'cf-arc-pulse', cx: bx.toFixed(1), cy: by.toFixed(1), r: 8 }));
+      }
+      const g = svgEl('g', { transform: 'translate(' + bx.toFixed(1) + ',' + by.toFixed(1) + ') rotate(' + ang.toFixed(1) + ')' });
+      g.append(svgEl('path', {
+        class: 'cf-arc-plane',
+        d: large ? 'M 7 0 L -4 -5 L -2 0 L -4 5 Z' : 'M 5 0 L -3 -3.5 L -1.5 0 L -3 3.5 Z',
+      }));
+      svg.append(g);
+    }
+  }
+  return svg;
+}
+
+/** Save the full replacement travelers list (POST /api/flights/<id>/travelers). */
+async function saveTravelers(e, nextList) {
+  return api('POST', '/flights/' + encodeURIComponent(e.tracked_id) + '/travelers', nextList);
+}
+
+/** Save the flight's confirmation code (owner only; "" clears it). */
+async function saveConfirmation(e, code) {
+  return api('POST', '/flights/' + encodeURIComponent(e.tracked_id) + '/confirmation', { confirmation: code });
+}
+
+/** The decorative barcode: plain bars from barcodeBars(). Hidden from
+ *  assistive tech; it encodes nothing and is not presented as scannable. */
+function barcodeNode(bars) {
+  return el('span', { class: 'cf-bc', 'aria-hidden': 'true' },
+    bars.map((b) => el('span', { class: 'cf-bc-bar cf-bc-w' + b.w + ' cf-bc-g' + b.g })));
+}
+
+/** The confirmation row at a ticket's foot (only when the flight has a code). */
+function codeRow(model) {
+  if (!model.confirmation) return null;
+  return el('div', { class: 'cf-tk-code' },
+    barcodeNode(model.bars),
+    el('span', { class: 'cf-tk-code-txt' },
+      el('span', { class: 'cf-tk-lbl' }, 'Conf'),
+      el('span', { class: 'cf-tk-code-val' }, model.confirmation)));
+}
+
+/** One labelled field of a ticket. */
+const tkField = (label, value, cls) => el('div', { class: 'cf-tk-field' + (cls ? ' ' + cls : '') },
+  el('span', { class: 'cf-tk-lbl' }, label), el('strong', { class: 'cf-tk-val' }, value));
+
+/** The right-hand rail of a boarding-pass card: a strip of tear-off tickets,
+ *  one per traveler (their seat, group and the flight's confirmation code),
+ *  or one stub with the gate/terminal/aircraft facts when there are none.
+ *  Inline editing of a traveler happens on their ticket; the owner adds
+ *  travelers and edits the confirmation code from the rail header. All
+ *  text goes through el() (text nodes). opts: { onChange, large }. */
+function passRail(e, opts) {
+  const onChange = opts && opts.onChange;
+  const large = !!(opts && opts.large);
+  const host = el('div', { class: 'cf-rail' + (large ? ' cf-rail-large' : '') });
+  const meId = state.me && state.me.user ? state.me.user.id : null;
+  let editIdx = null;
+  let adding = false;
+  let editingCode = false;
+
+  const stop = (ev) => ev.stopPropagation();
+  const changed = () => { render(); if (onChange) onChange(e); };
+
+  function travelerForm(t, idx, travelers) {
+    const nameIn = el('input', { type: 'text', class: 'cf-bp-in cf-bp-in-name', value: t.name || '',
+      maxlength: TRAVELER_CAPS.name, placeholder: 'Name', 'aria-label': 'Traveler name', onclick: stop });
+    const seatIn = el('input', { type: 'text', class: 'cf-bp-in cf-bp-in-seat', value: t.seat || '',
+      maxlength: TRAVELER_CAPS.seat, placeholder: 'Seat', 'aria-label': 'Seat', onclick: stop });
+    const grpIn = el('input', { type: 'text', class: 'cf-bp-in cf-bp-in-group', value: t.group || '',
+      maxlength: TRAVELER_CAPS.group, placeholder: 'Group', 'aria-label': 'Boarding group', onclick: stop });
+    const errNode = el('div', { class: 'cf-bp-err', hidden: true });
+    const saveBtn = el('button', { type: 'button', class: 'cf-bp-btn cf-bp-save' }, 'Save');
+    const cancelBtn = el('button', { type: 'button', class: 'cf-bp-btn', onclick: (ev) => {
+      stop(ev); editIdx = null; render();
+    } }, 'Cancel');
+    const removeBtn = e.is_owner ? el('button', { type: 'button', class: 'cf-bp-btn cf-bp-del', onclick: async (ev) => {
+      stop(ev);
+      saveBtn.disabled = true; cancelBtn.disabled = true; removeBtn.disabled = true;
+      const next = travelers.filter((_, j) => j !== idx);
+      try {
+        const r = await saveTravelers(e, next);
+        e.travelers = r.travelers || next;
+        editIdx = null;
+        toast('Traveler removed');
+        changed();
+      } catch (err) {
+        errNode.textContent = err.message || 'Could not remove traveler';
+        errNode.hidden = false;
+        toast(err.message || 'Could not remove traveler', true);
+        saveBtn.disabled = false; cancelBtn.disabled = false; removeBtn.disabled = false;
+      }
+    } }, 'Remove') : null;
+    saveBtn.addEventListener('click', async (ev) => {
+      stop(ev);
+      saveBtn.disabled = true; cancelBtn.disabled = true;
+      if (removeBtn) removeBtn.disabled = true;
+      errNode.hidden = true;
+      const next = travelers.map((x, j) => (j === idx
+        ? { user: x.user ?? null, name: nameIn.value.trim(), seat: seatIn.value.trim(), group: grpIn.value.trim() }
+        : x));
+      try {
+        const r = await saveTravelers(e, next);
+        e.travelers = r.travelers || next;
+        editIdx = null;
+        toast('Traveler saved');
+        changed();
+      } catch (err) {
+        // Keep the old e.travelers values untouched and display the error.
+        errNode.textContent = err.message || 'Could not save traveler';
+        errNode.hidden = false;
+        toast(err.message || 'Could not save traveler', true);
+        saveBtn.disabled = false; cancelBtn.disabled = false;
+        if (removeBtn) removeBtn.disabled = false;
+      }
+    });
+    return el('div', { class: 'cf-bp-edit', onclick: stop },
+      el('div', { class: 'cf-bp-edit-fields' }, nameIn, seatIn, grpIn),
+      el('div', { class: 'cf-bp-edit-actions' }, saveBtn, cancelBtn, removeBtn),
+      errNode);
+  }
+
+  function addForm(travelers) {
+    const users = e.traveler_users || [];
+    const userSel = users.length ? el('select', { class: 'cf-bp-in cf-bp-in-user', 'aria-label': 'Account', onclick: stop },
+      el('option', { value: '' }, 'Unlinked traveler'),
+      users.map((u) => el('option', { value: u.id }, u.name))) : null;
+    const nameIn = el('input', { type: 'text', class: 'cf-bp-in cf-bp-in-name', value: '',
+      maxlength: TRAVELER_CAPS.name, placeholder: 'Traveler name', 'aria-label': 'Traveler name', onclick: stop });
+    if (userSel) {
+      userSel.addEventListener('change', () => {
+        const hit = users.find((u) => u.id === userSel.value);
+        if (hit && !nameIn.value.trim()) nameIn.value = hit.name;
+      });
+    }
+    const seatIn = el('input', { type: 'text', class: 'cf-bp-in cf-bp-in-seat', value: '',
+      maxlength: TRAVELER_CAPS.seat, placeholder: 'Seat', 'aria-label': 'Seat', onclick: stop });
+    const grpIn = el('input', { type: 'text', class: 'cf-bp-in cf-bp-in-group', value: '',
+      maxlength: TRAVELER_CAPS.group, placeholder: 'Group', 'aria-label': 'Boarding group', onclick: stop });
+    const errNode = el('div', { class: 'cf-bp-err', hidden: true });
+    const addSave = el('button', { type: 'button', class: 'cf-bp-btn cf-bp-save' }, 'Add');
+    const addCancel = el('button', { type: 'button', class: 'cf-bp-btn', onclick: (ev) => {
+      stop(ev); adding = false; render();
+    } }, 'Cancel');
+    addSave.addEventListener('click', async (ev) => {
+      stop(ev);
+      addSave.disabled = true; addCancel.disabled = true;
+      errNode.hidden = true;
+      const entry = {
+        user: userSel && userSel.value ? userSel.value : null,
+        name: nameIn.value.trim(),
+        seat: seatIn.value.trim(),
+        group: grpIn.value.trim(),
+      };
+      const next = travelers.concat([entry]);
+      try {
+        const r = await saveTravelers(e, next);
+        e.travelers = r.travelers || next;
+        adding = false;
+        toast('Traveler added');
+        changed();
+      } catch (err) {
+        errNode.textContent = err.message || 'Could not add traveler';
+        errNode.hidden = false;
+        toast(err.message || 'Could not add traveler', true);
+        addSave.disabled = false; addCancel.disabled = false;
+      }
+    });
+    return el('div', { class: 'cf-bp-edit cf-bp-add-form', onclick: stop },
+      userSel ? el('div', { class: 'cf-bp-edit-fields' }, userSel) : null,
+      el('div', { class: 'cf-bp-edit-fields' }, nameIn, seatIn, grpIn),
+      el('div', { class: 'cf-bp-edit-actions' }, addSave, addCancel),
+      errNode);
+  }
+
+  function codeForm() {
+    const codeIn = el('input', { type: 'text', class: 'cf-bp-in cf-bp-in-code', value: e.confirmation || '',
+      maxlength: CONFIRMATION_CAP, placeholder: 'Confirmation', 'aria-label': 'Confirmation code',
+      autocapitalize: 'characters', spellcheck: 'false', onclick: stop });
+    const errNode = el('div', { class: 'cf-bp-err', hidden: true });
+    const saveBtn = el('button', { type: 'button', class: 'cf-bp-btn cf-bp-save' }, 'Save');
+    const cancelBtn = el('button', { type: 'button', class: 'cf-bp-btn', onclick: (ev) => {
+      stop(ev); editingCode = false; render();
+    } }, 'Cancel');
+    saveBtn.addEventListener('click', async (ev) => {
+      stop(ev);
+      saveBtn.disabled = true; cancelBtn.disabled = true;
+      errNode.hidden = true;
+      try {
+        const r = await saveConfirmation(e, codeIn.value.trim().toUpperCase());
+        e.confirmation = r.confirmation || '';
+        editingCode = false;
+        toast(e.confirmation ? 'Confirmation code saved' : 'Confirmation code cleared');
+        changed();
+      } catch (err) {
+        errNode.textContent = err.message || 'Could not save the confirmation code';
+        errNode.hidden = false;
+        toast(err.message || 'Could not save the confirmation code', true);
+        saveBtn.disabled = false; cancelBtn.disabled = false;
+      }
+    });
+    return el('div', { class: 'cf-bp-edit cf-rail-code-form', onclick: stop },
+      el('div', { class: 'cf-bp-edit-fields' }, codeIn),
+      el('div', { class: 'cf-bp-edit-actions' }, saveBtn, cancelBtn),
+      errNode);
+  }
+
+  function ticket(model, t, travelers) {
+    const code = codeRow(model);
+    if (editIdx === t.idx) {
+      return el('div', { class: 'cf-ticket is-editing' }, travelerForm(travelers[t.idx], t.idx, travelers));
+    }
+    return el('div', { class: 'cf-ticket' },
+      el('div', { class: 'cf-tk-top' },
+        el('span', { class: 'cf-tk-lbl' }, 'Passenger'),
+        el('span', { class: 'cf-tk-flight' }, model.flight),
+        t.editable ? el('button', {
+          type: 'button', class: 'cf-bp-edit-btn',
+          'aria-label': 'Edit ' + t.name,
+          onclick: (ev) => { stop(ev); editIdx = t.idx; adding = false; editingCode = false; render(); },
+        }, 'Edit') : null),
+      el('div', { class: 'cf-tk-body' },
+        el('div', { class: 'cf-tk-pax' },
+          el('span', { class: 'cf-tk-av cf-av-' + t.colour, 'aria-hidden': 'true' }, t.initials),
+          el('div', { class: 'cf-tk-who' },
+            el('strong', { class: 'cf-tk-name' }, t.name),
+            el('span', { class: 'cf-tk-group' },
+              el('span', { class: 'cf-tk-lbl' }, 'Group'), ' ', t.group || '—'))),
+        el('div', { class: 'cf-tk-seat' },
+          el('span', { class: 'cf-tk-lbl' }, 'Seat'),
+          el('strong', { class: 'cf-tk-seat-val' }, t.seat || '—'))),
+      code);
+  }
+
+  function stubTicket(model) {
+    const facts = model.stub || [];
+    return el('div', { class: 'cf-ticket cf-ticket-stub' },
+      el('div', { class: 'cf-tk-top' },
+        el('span', { class: 'cf-tk-lbl' }, 'Flight'),
+        el('span', { class: 'cf-tk-flight' }, model.flight)),
+      facts.length
+        ? el('div', { class: 'cf-tk-facts' }, facts.map(([k, v]) => tkField(k, String(v))))
+        : el('div', { class: 'cf-bp-empty' },
+            e.snapshot ? 'No gate or seat data yet.' : 'Gate, terminal and aircraft appear once live-tracked.'),
+      codeRow(model));
+  }
+
+  function render() {
+    const travelers = e.travelers || [];
+    const model = ticketRail(e, meId);
+    const canAdd = !!(e.is_owner && e.tracked_id);
+    const head = el('div', { class: 'cf-rail-head' },
+      el('span', { class: 'cf-rail-label' }, 'Boarding pass'),
+      model.shared ? el('span', { class: 'cf-bp-shared' }, 'Shared trip') : null,
+      el('span', { class: 'cf-rail-spacer' }),
+      model.canEditCode && !editingCode ? el('button', {
+        type: 'button', class: 'cf-bp-action cf-rail-code-btn',
+        'aria-label': model.confirmation ? 'Edit confirmation code' : 'Add confirmation code',
+        onclick: (ev) => { stop(ev); editingCode = true; adding = false; editIdx = null; render(); },
+      }, model.confirmation ? 'Code' : '+ Code') : null,
+      canAdd && !adding ? el('button', {
+        type: 'button', class: 'cf-bp-action',
+        onclick: (ev) => { stop(ev); adding = true; editIdx = null; editingCode = false; render(); },
+      }, '+ Add traveler') : null);
+    const tickets = model.tickets.length
+      ? model.tickets.map((t) => ticket(model, t, travelers))
+      : [stubTicket(model)];
+    fill(host,
+      head,
+      editingCode && model.canEditCode ? codeForm() : null,
+      adding && canAdd ? addForm(travelers) : null,
+      el('div', { class: 'cf-rail-tickets' }, tickets),
+      model.note ? el('p', { class: 'cf-rail-note' }, model.note) : null);
+  }
+
+  render();
+  return host;
+}
+
+/** One dark-navy boarding-pass card in the single-column list: the pick
+ *  button frames its route on the globe (or opens the sheet on phones);
+ *  "Details ›" opens the in-place detail view; past the perforation sits
+ *  the ticket rail (one ticket per traveler, inline editing when allowed). */
+function flightRow(e, ap, picked, opts) {
+  const tzOf = (c) => (ap[c] || {}).tz;
   const city = (c) => (ap[c] || {}).city || '';
-  const times = t.dep && t.dep.time
-    ? t.dep.time + ' → ' + ((t.arr && t.arr.time) || '—') + (t.shift ? (t.shift > 0 ? ' +' : ' ') + t.shift : '')
-    : null;
+  const t = rowTimes(e, tzOf);
+  const dep = sheetSide(e, 'dep', ap);
+  const arr = sheetSide(e, 'arr', ap);
+  const st = cardStatusInfo(e, Date.now(), tzOf, opts && opts.today);
+  const mins = flightMinutes(e, tzOf);
+  const prog = flightProgress(e, Date.now(), tzOf);
   const mapped = onGlobe(e, ap);
-  const pick = el('button', { type: 'button', class: 'cf-pick', 'aria-pressed': String(picked),
+  const openDetail = opts && opts.onOpenDetail;
+  const onChange = opts && opts.onTravelersChange;
+
+  const endBlock = (code, side, right, shift) => el('div', { class: 'cf-bp-end' + (right ? ' cf-right' : '') },
+    el('div', { class: 'cf-bp-code' }, code || '—'),
+    el('div', { class: 'cf-bp-city' }, city(code) || '—'),
+    el('div', { class: 'cf-bp-time' },
+      el('span', {}, (side.time || '—') + (right && shift ? (shift > 0 ? ' +' : ' ') + shift : '')),
+      side.struck ? el('s', { class: 'cf-bp-struck', title: 'Scheduled' }, side.struck) : null));
+
+  const pick = el('button', { type: 'button', class: 'cf-pick cf-bp-pick', 'aria-pressed': String(picked),
     title: mapped ? 'Show this route on the globe' : 'Not on the globe: an airport is not in the reference table' },
-    el('span', { class: 'cf-row-date' },
-      el('strong', {}, e.date ? e.date.slice(8, 10) : '—'),
-      el('span', {}, e.date ? new Intl.DateTimeFormat('en-US', { month: 'short', timeZone: 'UTC' }).format(new Date(e.date + 'T12:00:00Z')) : '')),
-    el('span', { class: 'cf-row-main' },
-      el('span', { class: 'cf-row-route' },
-        el('strong', {}, e.origin || '—'), el('span', { class: 'cf-plane', 'aria-hidden': 'true' }, '✈'),
-        el('strong', {}, e.destination || '—'), chip(e)),
-      el('span', { class: 'muted small' }, [city(e.origin), city(e.destination)].filter(Boolean).join(' to ')),
-      el('span', { class: 'small' }, [flightLabel(e), longDate(e.date)].join(' · ')),
-      el('span', { class: 'small muted' }, [times, e.minutes != null ? fmtMinutes(e.minutes) : null,
-        e.miles != null ? fmtMiles(e.miles) : null, mapped ? null : 'not on the globe'].filter(Boolean).join(' · '))));
-  const open = el('a', { class: 'cf-open small', href: BASE + '/flight/' + encodeURIComponent(e.key),
-    'aria-label': 'Details: ' + flightLabel(e) + ', ' + (e.origin || '—') + ' to ' + (e.destination || '—') }, 'Details ›');
-  return el('div', { class: 'cf-pick-row' + (picked ? ' selected' : ''), 'data-key': e.key }, pick, open);
+    el('div', { class: 'cf-bp-head' },
+      el('div', { class: 'cf-bp-head-left' },
+        el('strong', { class: 'cf-bp-ident' }, flightLabel(e)),
+        el('span', { class: 'cf-bp-when' }, [airlineName(e), longDate(e.date)].filter(Boolean).join(' · '))),
+      el('div', { class: 'cf-bp-head-right' },
+        el('span', { class: 'cf-bp-pill cf-' + st.tone }, st.label))),
+    el('div', { class: 'cf-bp-mid' },
+      endBlock(e.origin, dep, false, 0),
+      el('div', { class: 'cf-bp-arc-wrap' },
+        routeArcSvg(prog, { large: false }),
+        el('div', { class: 'cf-bp-arc-meta' },
+          [mins != null ? fmtMinutes(mins) : null, e.miles != null ? fmtMiles(e.miles) : null, mapped ? null : 'unmapped']
+            .filter(Boolean).join(' · '))),
+      endBlock(e.destination, arr, true, t.shift)));
+
+  const open = el('a', { class: 'cf-open cf-bp-open small', href: BASE + '/flight/' + encodeURIComponent(e.key),
+    'aria-label': 'Details: ' + flightLabel(e) + ', ' + (e.origin || '—') + ' to ' + (e.destination || '—'),
+    onclick: (ev) => { if (openDetail) { ev.preventDefault(); openDetail(e.key); } } }, 'Details ›');
+
+  return el('article', { class: 'cf-pick-row cf-bp cf-bp-split' + (picked ? ' selected' : ''), 'data-key': e.key },
+    el('div', { class: 'cf-bp-main' }, pick, open),
+    passRail(e, { onChange }));
 }
 
 function statsStrip(data) {
@@ -209,26 +561,30 @@ const cityWords = (e, ap) => {
 /** The airline's name when it is stored as one (not as a 2–3 letter code). */
 const airlineName = (e) => (e.airline && !/^[A-Za-z0-9]{2,3}$/.test(e.airline) ? e.airline : '');
 
-/** The collapsed sheet's summary: the flight, its route in words, both ends
- *  with their times, and where it stands. A tap opens it in the sheet. */
+/** The collapsed sheet's summary: dark-navy boarding-pass card. A tap opens it in the sheet. */
 function flightCard(e, ap, today, onOpen) {
   const tzOf = (c) => (ap[c] || {}).tz;
   const t = rowTimes(e, tzOf);
-  const st = flightStatus(e, Date.now(), tzOf, today);
-  const end = (code, p, right) => el('span', { class: 'cf-card-end' + (right ? ' cf-right' : '') },
+  const dep = sheetSide(e, 'dep', ap);
+  const arr = sheetSide(e, 'arr', ap);
+  const st = cardStatusInfo(e, Date.now(), tzOf, today);
+  const prog = flightProgress(e, Date.now(), tzOf);
+  const end = (code, side, right) => el('span', { class: 'cf-card-end' + (right ? ' cf-right' : '') },
     el('strong', { class: 'cf-card-code' }, code || '—'),
-    el('span', { class: 'cf-card-time' }, (p && p.time) || '—'));
-  const card = el('button', { type: 'button', class: 'cf-card', 'data-key': e.key,
+    el('span', { class: 'cf-card-time' },
+      (side.time || '—') + (right && t.shift ? (t.shift > 0 ? ' +' : ' ') + t.shift : ''),
+      side.struck ? el('s', { class: 'cf-bp-struck', title: 'Scheduled' }, side.struck) : null));
+  const card = el('button', { type: 'button', class: 'cf-card cf-bp-card', 'data-key': e.key,
     'aria-label': flightLabel(e) + ', ' + cityWords(e, ap) + ', ' + st.label + '. Open in the sheet.' },
     el('span', { class: 'cf-card-top' },
       el('strong', { class: 'cf-card-ident' }, flightLabel(e)),
-      el('span', { class: 'muted small cf-card-when' }, [airlineName(e), longDate(e.date)].filter(Boolean).join(' · ')),
-      el('span', { class: 'cf-card-tag cf-' + st.tone }, st.tag)),
+      el('span', { class: 'cf-card-when' }, [airlineName(e), longDate(e.date)].filter(Boolean).join(' · ')),
+      e.shared_trip ? el('span', { class: 'cf-bp-shared' }, 'Shared trip') : null,
+      el('span', { class: 'cf-card-tag cf-' + st.tone }, st.tag || st.label)),
     el('span', { class: 'cf-card-words' }, cityWords(e, ap)),
-    el('span', { class: 'cf-card-ends' }, end(e.origin, t.dep),
-      el('span', { class: 'cf-card-mid', 'aria-hidden': 'true' }, el('span', { class: 'cf-card-line' }), '✈', el('span', { class: 'cf-card-line' })),
-      end(e.destination, t.arr ? Object.assign({}, t.arr, { time: t.arr.time && t.shift ? t.arr.time + (t.shift > 0 ? ' +' : ' ') + t.shift : t.arr.time }) : null, true)),
-    el('span', { class: 'cf-card-status cf-' + st.tone }, st.label));
+    el('span', { class: 'cf-card-ends' }, end(e.origin, dep),
+      el('span', { class: 'cf-card-mid', 'aria-hidden': 'true' }, routeArcSvg(prog, { large: false })),
+      end(e.destination, arr, true)));
   card.addEventListener('click', () => onOpen(e.key));
   return card;
 }
@@ -270,6 +626,12 @@ function sheetDetail(e, ap, today, onBack) {
   const banner = sheetBanner(el('div', {}), e, ap, today);
   const back = el('button', { type: 'button', class: 'cf-sx-back' }, '‹ Flights');
   back.addEventListener('click', onBack);
+  const paxCard = el('div', { class: 'cf-bp cf-sx-pax' },
+    passRail(e, { onChange: (u) => { if (sheetCallbacks.onTravelersChange) sheetCallbacks.onTravelersChange(u); } }));
+  const more = el('a', { class: 'cf-sx-more', href: BASE + '/flight/' + encodeURIComponent(e.key),
+    onclick: (ev) => {
+      if (sheetCallbacks.onOpenFull) { ev.preventDefault(); sheetCallbacks.onOpenFull(e.key); }
+    } }, 'Full details ›');
   return { banner, nodes: [
     back,
     el('div', { class: 'cf-sx-title' }, el('strong', { class: 'cf-sx-ident' }, flightLabel(e)),
@@ -280,7 +642,8 @@ function sheetDetail(e, ap, today, onBack) {
     el('div', { class: 'cf-sx-divider', 'aria-hidden': 'true' },
       el('span', {}, [mins != null ? fmtMinutes(mins) : null, e.miles != null ? fmtMiles(e.miles) : null].filter(Boolean).join(' · ') || '✈')),
     sheetEnd('Arrival', sheetSide(e, 'arr', ap)),
-    el('a', { class: 'cf-sx-more', href: BASE + '/flight/' + encodeURIComponent(e.key) }, 'Full details ›'),
+    paxCard,
+    more,
   ] };
 }
 
@@ -363,7 +726,7 @@ function addFlightButton(today, done, cls) {
   return el('button', { type: 'button', class: 'btn small ' + cls, onclick: () => addFlightDialog(today, done) }, 'Add a flight');
 }
 
-async function showList(which) {
+async function showList(which, initialKey) {
   const app = $('#app');
   const seq = listSeq;
   let data;
@@ -374,7 +737,11 @@ async function showList(which) {
   if (seq !== listSeq) return; // the user has moved on
   const ap = data.airports || {};
   const sets = splitFlights(data.flights, data.today);   // { upcoming, past }
-  const st = { which, key: null, open: null };   // open: the flight shown inside the phone sheet
+  if (initialKey) {
+    const hit = data.flights.find((x) => x.key === initialKey);
+    if (hit && isPast(hit, data.today)) which = 'past';
+  }
+  const st = { which, key: null, open: null, detail: null };   // open: sheet flight; detail: in-place detail flight
   const label = (w) => (w === 'past' ? 'Previous' : 'Upcoming') + ' (' + sets[w].length + ')';
   const btns = {};
   for (const w of ['upcoming', 'past']) {
@@ -386,6 +753,7 @@ async function showList(which) {
   const mapNode = el('div', { id: 'cf-globe', class: 'home-map' });
   const peek = el('div', { class: 'wl-sheet-only cf-peek' });
   const detail = el('div', { class: 'wl-sheet-only cf-sx' });
+  const detailShell = el('div', { class: 'cf cf-detail-shell', hidden: true });
   let banner = null;
   // After an add, draw the list again on the set the flight landed in.
   const reload = (w) => {
@@ -406,8 +774,46 @@ async function showList(which) {
       list, note, portabilityRow(() => reload(st.which))),
     figureTiles(data));
 
+  function syncTravelers(updated) {
+    const item = byKey(updated.key);
+    if (item && item !== updated) {
+      item.travelers = updated.travelers;
+      item.confirmation = updated.confirmation;
+    }
+    drawList();
+    drawPeek();
+  }
+
+  /** After a removal: drop the flight from the loaded data (in place, so the
+   *  globe sees it), take its row out of the page and redraw what counts it.
+   *  No reload. Stats tiles catch up on the next visit. */
+  function removeFlight(key) {
+    if (seq !== listSeq) return;
+    for (const arr of [data.flights, sets.upcoming, sets.past]) {
+      const i = arr.findIndex((x) => x.key === key);
+      if (i >= 0) arr.splice(i, 1);
+    }
+    for (const k of ['upcoming', 'past']) btns[k].textContent = label(k);
+    if (st.key === key) st.key = null;
+    if (st.open === key && sheet) closeFlight();
+    const row = list.querySelector('.cf-pick-row[data-key="' + CSS.escape(key) + '"]');
+    if (row) {
+      const group = row.closest('.cf-year-group');
+      row.remove();
+      if (group && !group.querySelector('.cf-pick-row')) group.remove();
+    }
+    if (!sets[st.which].length) drawList();   // the empty-set message
+    drawPeek();
+    if (globe) globe.draw(null);
+  }
+
   function drawList() {
     const rows = sets[st.which];
+    const rowOpts = {
+      today: data.today,
+      onOpenDetail: openDetailInPlace,
+      onTravelersChange: syncTravelers,
+    };
     if (!rows.length) {
       const other = sets.past.length && st.which === 'upcoming';
       fill(list, st.which === 'past'
@@ -416,9 +822,9 @@ async function showList(which) {
       other ? el('button', { type: 'button', class: 'btn small', onclick: () => setWhich('past') }, 'Show previous flights (' + sets.past.length + ')') : null);
     } else if (st.which === 'past') {
       fill(list, byYear(rows).map((g) => el('div', { class: 'cf-year-group' },
-        el('h3', { class: 'cf-year' }, g.year), g.flights.map((e) => flightRow(e, ap, e.key === st.key)))));
+        el('h3', { class: 'cf-year' }, g.year), g.flights.map((e) => flightRow(e, ap, e.key === st.key, rowOpts)))));
     } else {
-      fill(list, rows.map((e) => flightRow(e, ap, e.key === st.key)));
+      fill(list, rows.map((e) => flightRow(e, ap, e.key === st.key, rowOpts)));
     }
     list.querySelectorAll('.cf-pick-row').forEach((row) => {
       // On a phone a row opens its flight in the sheet (and frames it).
@@ -490,35 +896,71 @@ async function showList(which) {
   $('#crumb').textContent = 'Flights';
   app.className = 'home-page';
   const page = el('div', { class: 'home cf-globe-page' }, mapNode);
+
+  function closeDetailInPlace() {
+    st.detail = null;
+    if (detailMap) { detailMap.remove(); detailMap = null; }
+    if (detailSheet) { detailSheet.destroy(); detailSheet = null; }
+    detailShell.hidden = true;
+    fill(detailShell);
+    page.classList.remove('is-detail-open');
+    history.replaceState(null, '', st.which === 'past' ? BASE + '/past' : BASE);
+    drawList();
+    drawPeek();
+  }
+
+  function openDetailInPlace(key) {
+    st.detail = key;
+    page.classList.add('is-detail-open');
+    detailShell.hidden = false;
+    history.replaceState(null, '', BASE + '/flight/' + encodeURIComponent(key));
+    showDetail(detailShell, key, {
+      seq,
+      isStillOpen: () => seq === listSeq && st.detail === key,
+      backLabel: st.which === 'past' ? '← Previous flights' : '← Upcoming flights',
+      onBack: closeDetailInPlace,
+      onTravelersChange: syncTravelers,
+      onReload: () => openDetailInPlace(key),
+      onRemoved: (k) => { closeDetailInPlace(); removeFlight(k); },
+    });
+  }
+
+  sheetCallbacks = { onOpenFull: openDetailInPlace, onTravelersChange: syncTravelers };
+
   sheet = bottomSheet(page, {
     content: [sheetHead, peek, detail, tiles],
     // Collapsed, the sheet shows the card, or with a flight open its head
     // down to the status banner.
     peek: () => (st.open && banner ? banner.offsetTop + banner.offsetHeight : peek.offsetTop + peek.offsetHeight) + 6,
   });
-  page.append(sheet.node);
+  page.append(sheet.node, detailShell);
   fill(app, page);
   drawList();
   drawPeek();
   sheet.start();
+  if (initialKey) openDetailInPlace(initialKey);
   // The countdowns ("Lands in 1h 20m") move on with the clock.
   sheetTick = setInterval(() => {
     if (seq !== listSeq) return;
     if (st.open && banner) { const e = byKey(st.open); if (e) sheetBanner(banner, e, ap, data.today); }
     else drawPeek();
   }, 30000);
-  drawFlightGlobe(mapNode, data, sets, st, seq, (key) => pick(key, false));
+  drawFlightGlobe(mapNode, data, sets, st, seq, (key) => pick(key, false), openDetailInPlace);
 }
 
 /** The globe under the list: every flight of the chosen set as a great-circle
  *  line, its airports as dots. Leaves `globe` set with a draw(frameKey,
  *  reframe) that redraws for the current set and selection. */
-function drawFlightGlobe(node, data, sets, st, seq, onPick) {
+function drawFlightGlobe(node, data, sets, st, seq, onPick, onOpenDetail) {
   const ap = data.airports || {};
   import('./globe.js').then((G) => {
     const view = G.logic.setView(sets[st.which], ap);
     return G.openGlobe(node, {
       config: state.config, mode: 'flights', view,
+      // Desktop: open centred in the map beside the list panel, not behind it
+      // (tilePadding measures the panel, so it follows its breakpoints).
+      // Phones keep today's frame: no opening padding.
+      padding: () => (isPhone() ? null : tilePadding(node)),
       basemap: pickBasemap(state.config, readChoice(localStorage, CHOICE_KEY), isDark()),
       onBasemap: (name) => saveChoice(localStorage, CHOICE_KEY, name),
     }).then((g) => {
@@ -565,7 +1007,8 @@ function drawFlightGlobe(node, data, sets, st, seq, onPick) {
         popup(el('div', { class: 'popup' },
           el('strong', {}, (e.origin || '—') + ' → ' + (e.destination || '—')),
           el('div', { class: 'muted small' }, flightLabel(e) + ' · ' + longDate(e.date)),
-          el('a', { href: BASE + '/flight/' + encodeURIComponent(e.key) }, 'Details →')),
+          el('a', { href: BASE + '/flight/' + encodeURIComponent(e.key),
+            onclick: (ev2) => { if (onOpenDetail) { ev2.preventDefault(); onOpenDetail(e.key); } } }, 'Details →')),
         [ev.lngLat.lng, ev.lngLat.lat]);
       });
       G.pointerOver(map, ['flight-airports', 'flight-routes-hit']);
@@ -665,34 +1108,6 @@ function aircraftBlock(d, ap) {
   return el('div', { class: 'card cf-panel' }, el('h3', {}, 'Aircraft'), rows);
 }
 
-function perfLines(p, noun) {
-  if (!p.tracked) return [el('p', { class: 'muted' }, 'No tracking history yet.')];
-  const basis = 'Based on the ' + p.tracked + ' time' + (p.tracked === 1 ? '' : 's') + ' we’ve tracked ' + noun
-    + (p.completed !== p.tracked ? ' (' + p.completed + ' completed)' : '') + '.';
-  const out = [];
-  if (p.completed) {
-    out.push(el('div', { class: 'cf-perf' },
-      el('div', {}, el('strong', { class: 'cf-big' }, p.on_time_pct + '%'), el('span', { class: 'muted small' }, ' on time (' + p.on_time + ' of ' + p.completed + ' arrived under ' + p.late_threshold + ' min late)')),
-      el('div', { class: 'small' }, 'Average arrival delay ' + delayText(p.avg_arrival_delay) + ' · worst ' + delayText(p.worst_arrival_delay))));
-  } else {
-    out.push(el('p', { class: 'muted' }, 'None completed yet, so there are no on-time figures.'));
-  }
-  if (p.median_departure_delay != null) out.push(el('div', { class: 'small' }, 'Typical departure: ' + delayText(p.median_departure_delay) + ' (median)'));
-  if (p.cancelled || p.diverted) out.push(el('div', { class: 'small' }, [p.cancelled ? p.cancelled + ' cancelled' : '', p.diverted ? p.diverted + ' diverted' : ''].filter(Boolean).join(' · ')));
-  out.push(el('p', { class: 'muted small' }, basis));
-  return out;
-}
-
-function performanceBlock(d) {
-  const { flight, route } = d.performance;
-  const e = d.flight;
-  return el('div', { class: 'card cf-panel' }, el('h3', {}, 'On-time performance'),
-    perfLines(flight, 'this flight'),
-    route.tracked > flight.tracked
-      ? [el('h4', {}, e.origin + ' → ' + e.destination + ', any flight'), perfLines(route, 'this route')] : null,
-    el('p', { class: 'muted small' }, 'From our own tracking only — the flight-data plan offers no historical performance, so nothing here is estimated.'));
-}
-
 function eventsBlock(d, ap) {
   if (!d.events.length) return null;
   const e = d.flight;
@@ -714,7 +1129,7 @@ function eventsBlock(d, ap) {
 }
 
 function drawRouteMap(node, d) {
-  teardownFlightsClaude();
+  if (detailMap) { detailMap.remove(); detailMap = null; }
   const L = window.L;
   if (!L || !d.path) return;
   detailMap = L.map(node, { worldCopyJump: true, zoomControl: false, attributionControl: true, scrollWheelZoom: false, preferCanvas: true });
@@ -728,17 +1143,101 @@ function drawRouteMap(node, d) {
   detailMap.fitBounds(d.path, { padding: [28, 28] });
 }
 
-async function showDetail(body, key) {
+function phaseTimelineBlock(e, ap) {
+  const tzOf = (c) => (ap[c] || {}).tz;
+  const phases = flightPhaseStates(e, Date.now(), tzOf);
+  return el('section', { class: 'card cf-panel cf-timeline-card', 'aria-label': 'Flight phases' },
+    el('h3', {}, 'Flight timeline'),
+    el('ol', { class: 'cf-timeline' }, phases.map((ph) =>
+      el('li', { class: 'cf-phase is-' + ph.state },
+        el('span', { class: 'cf-phase-dot', 'aria-hidden': 'true' }),
+        el('span', { class: 'cf-phase-label' }, ph.label),
+        ph.detail ? el('span', { class: 'cf-phase-detail' }, ph.detail) : null))));
+}
+
+function statTilesBlock(e, ap, today) {
+  const tzOf = (c) => (ap[c] || {}).tz;
+  const tiles = flightStatTiles(e, Date.now(), tzOf, today);
+  return el('section', { class: 'cf-stat-tiles', 'aria-label': 'Live flight stats' },
+    tiles.map((t) => el('div', { class: 'cf-stat-tile' + (t.tone ? ' cf-tone-' + t.tone : '') },
+      el('span', { class: 'cf-stat-lbl' }, t.label),
+      el('strong', { class: 'cf-stat-val' }, t.value),
+      t.sub ? el('span', { class: 'cf-stat-sub' }, t.sub) : null)));
+}
+
+function bookingCard(e) {
+  if (e.trip) {
+    return el('div', { class: 'card cf-panel' }, el('h3', {}, 'Booking'),
+      el('div', {}, el('a', { href: '#/trip/' + encodeURIComponent(e.trip.slug) }, e.trip.name + ' →')),
+      e.also_on.map((t) => el('div', {}, el('a', { href: '#/trip/' + encodeURIComponent(t.slug) }, t.name + ' →'))),
+      e.seat ? el('div', { class: 'small' }, 'Seat ' + e.seat) : null,
+      bookedParts(e.depart_local) ? el('div', { class: 'small muted' }, 'Booked: departs ' + (bookedParts(e.depart_local).time || '—')
+        + (bookedParts(e.arrive_local) ? ', arrives ' + (bookedParts(e.arrive_local).time || '—') : '') + ' (local times)') : null);
+  }
+  if (e.manual) {
+    return el('div', { class: 'card cf-panel' }, el('h3', {}, 'Booking'),
+      el('p', { class: 'muted' }, 'Added by hand — not on a trip.'));
+  }
+  return null;
+}
+
+/** The one removal control, at the very bottom of the detail view (owner
+ *  ruling, Dec 9: never on a list card). A flight the viewer may remove
+ *  (server flag can_remove) gets the app's delete pattern: a danger button
+ *  and confirm() first. A trip's flight the viewer owns carries remove_note
+ *  (the text DELETE answers 409 with), shown in its place. Otherwise nothing. */
+function removeBlock(e, o) {
+  if (e.can_remove && e.tracked_id) {
+    const btn = el('button', { type: 'button', class: 'btn small danger cf-detail-remove-btn',
+      'aria-label': 'Remove ' + flightLabel(e), onclick: async () => {
+        if (!confirm('Remove "' + flightLabel(e) + (e.date ? ', ' + longDate(e.date) : '') + '" from your flights?')) return;
+        btn.disabled = true;
+        try {
+          await api('DELETE', '/flights/' + encodeURIComponent(e.tracked_id));
+          toast('Flight removed');
+          if (o.onRemoved) o.onRemoved(e.key); else location.hash = BASE;
+        } catch (err) {
+          toast(err.message || 'Could not remove the flight', true);
+          btn.disabled = false;
+        }
+      } }, 'Remove flight…');
+    return el('div', { class: 'cf-detail-remove' }, btn);
+  }
+  if (e.remove_note) return el('div', { class: 'cf-detail-remove' }, el('p', { class: 'muted small cf-detail-remove-note' }, e.remove_note));
+  return null;
+}
+
+async function showDetail(body, key, opts) {
+  const o = opts || {};
+  if (detailMap) { detailMap.remove(); detailMap = null; }
+  if (detailSheet) { detailSheet.destroy(); detailSheet = null; }
   fill(body, el('p', { class: 'muted pad' }, 'Loading…'));
   let d;
   try { d = await api('GET', '/flightlog/' + encodeURIComponent(key)); } catch (e) {
-    fill(body, el('p', {}, el('a', { href: BASE }, '← All flights')), el('p', { class: 'pad error' }, e.message));
+    if (o.isStillOpen && !o.isStillOpen()) return;
+    const back = o.onBack
+      ? el('button', { type: 'button', class: 'btn small cf-back', onclick: o.onBack }, '← All flights')
+      : el('a', { class: 'cf-back', href: BASE }, '← All flights');
+    fill(body, el('div', { class: 'cf-detail-wrap' }, back, el('p', { class: 'pad error' }, e.message)));
     return;
   }
+  if (o.isStillOpen && !o.isStillOpen()) return;
   const e = d.flight;
-  const ap = d.airports;
-  const back = el('a', { class: 'cf-back', href: isPast(e, d.today) ? BASE + '/past' : BASE },
-    isPast(e, d.today) ? '← Previous flights' : '← Upcoming flights');
+  const ap = d.airports || {};
+  const tzOf = (c) => (ap[c] || {}).tz;
+  const city = (c) => (ap[c] || {}).city || '';
+  const dep = sheetSide(e, 'dep', ap);
+  const arr = sheetSide(e, 'arr', ap);
+  const t = rowTimes(e, tzOf);
+  const st = cardStatusInfo(e, Date.now(), tzOf, d.today);
+  const prog = flightProgress(e, Date.now(), tzOf);
+  const mins = flightMinutes(e, tzOf);
+
+  const backLabel = o.backLabel || (isPast(e, d.today) ? '← Previous flights' : '← Upcoming flights');
+  const back = o.onBack
+    ? el('button', { type: 'button', class: 'btn small cf-back', onclick: o.onBack }, backLabel)
+    : el('a', { class: 'cf-back', href: isPast(e, d.today) ? BASE + '/past' : BASE }, backLabel);
+
   const canRefresh = d.configured && e.tracked_id && isAdmin();
   const refresh = canRefresh ? el('button', { class: 'btn small', type: 'button', onclick: async (ev) => {
     ev.target.disabled = true;
@@ -747,37 +1246,68 @@ async function showDetail(body, key) {
       const r = await api('POST', '/flights/' + encodeURIComponent(e.tracked_id) + '/refresh');
       toast(r.message || 'Refreshed');
     } catch (err) { toast(err.message, true); }
-    showDetail(body, key);
+    if (o.onReload) o.onReload(); else showDetail(body, key, o);
   } }, 'Refresh') : null;
-  const city = (c) => (ap[c] || {}).city || '';
+
+  const endHero = (code, side, right, shift) => el('div', { class: 'cf-bp-end' + (right ? ' cf-right' : '') },
+    el('div', { class: 'cf-code cf-bp-hero-code' }, code || '—'),
+    el('div', { class: 'cf-bp-city' }, city(code) || '—'),
+    el('div', { class: 'cf-bp-time' },
+      el('span', {}, (side.time || '—') + (right && shift ? (shift > 0 ? ' +' : ' ') + shift : '')),
+      side.struck ? el('s', { class: 'cf-bp-struck', title: 'Scheduled' }, side.struck) : null));
+
+  const hero = el('section', { class: 'cf-bp cf-bp-hero' },
+    el('div', { class: 'cf-bp-head' },
+      el('div', { class: 'cf-bp-head-left' },
+        el('span', { class: 'cf-bp-ident' }, flightLabel(e)),
+        el('span', { class: 'cf-bp-when' }, [airlineName(e), longDate(e.date)].filter(Boolean).join(' · '))),
+      el('div', { class: 'cf-bp-head-right' },
+        e.shared_trip ? el('span', { class: 'cf-bp-shared' }, 'Shared trip') : null,
+        el('span', { class: 'cf-bp-pill cf-' + st.tone }, st.label))),
+    el('div', { class: 'cf-bp-mid cf-bp-hero-mid' },
+      endHero(e.origin, dep, false, 0),
+      el('div', { class: 'cf-bp-arc-wrap' },
+        routeArcSvg(prog, { large: true }),
+        el('div', { class: 'cf-bp-arc-meta' },
+          [mins != null ? fmtMinutes(mins) : null, e.miles != null ? fmtMiles(e.miles) : 'distance unknown']
+            .filter(Boolean).join(' · '))),
+      endHero(e.destination, arr, true, t.shift)),
+    e.last_checked ? el('div', { class: 'cf-bp-checked' }, 'Last checked ' + new Date(e.last_checked).toLocaleString()
+      + (e.checks ? ' · ' + e.checks + ' snapshot' + (e.checks === 1 ? '' : 's') + ' recorded' : '')) : null);
+
   const mapNode = d.path ? el('div', { class: 'cf-map', id: 'cf-map' }) : null;
-  fill(body,
-    back,
-    el('section', { class: 'cf-hero' },
-      el('div', { class: 'cf-hero-top' },
-        el('span', { class: 'cf-ident' }, flightLabel(e)),
-        el('span', { class: 'muted' }, (e.airline && !/^[A-Za-z0-9]{2,3}$/.test(e.airline) ? e.airline + ' · ' : '') + longDate(e.date)),
-        el('span', { class: 'spacer' }), chip(e), refresh),
-      el('div', { class: 'cf-hero-route' },
-        el('div', {}, el('div', { class: 'cf-code' }, e.origin || '—'), el('div', { class: 'muted small' }, city(e.origin))),
-        el('div', { class: 'cf-hero-mid muted small' },
-          el('div', {}, e.minutes != null ? fmtMinutes(e.minutes) : ''),
-          el('div', { class: 'cf-line', 'aria-hidden': 'true' }, '✈'),
-          el('div', {}, e.miles != null ? fmtMiles(e.miles) : 'distance unknown')),
-        el('div', { class: 'cf-right' }, el('div', { class: 'cf-code' }, e.destination || '—'), el('div', { class: 'muted small' }, city(e.destination)))),
-      e.last_checked ? el('div', { class: 'muted small' }, 'Last checked ' + new Date(e.last_checked).toLocaleString()
-        + (e.checks ? ' · ' + e.checks + ' snapshot' + (e.checks === 1 ? '' : 's') + ' recorded' : '')) : null),
+
+  const paxPass = el('section', { class: 'cf-bp cf-detail-pax-card', 'aria-label': 'Boarding pass passengers' },
+    el('div', { class: 'cf-bp-head cf-detail-pax-head' },
+      el('div', { class: 'cf-bp-head-left' },
+        el('strong', { class: 'cf-bp-ident' }, flightLabel(e)),
+        el('span', { class: 'cf-bp-when' }, (e.origin || '—') + ' → ' + (e.destination || '—'))),
+      el('span', { class: 'cf-bp-pill cf-' + st.tone }, st.label)),
+    passRail(e, { onChange: o.onTravelersChange, large: true }));
+
+  const leftCol = el('aside', { class: 'cf-detail-left' }, paxPass, bookingCard(e));
+  const mainCol = el('div', { class: 'cf-detail-main' },
+    hero,
+    statTilesBlock(e, ap, d.today),
+    phaseTimelineBlock(e, ap),
     liveNote(d),
     el('div', { class: 'cf-sides' }, sideBlock('Departure', e, 'dep', ap), sideBlock('Arrival', e, 'arr', ap)),
     mapNode,
-    el('div', { class: 'cf-panels' }, aircraftBlock(d, ap), performanceBlock(d), eventsBlock(d, ap),
-      e.trip ? el('div', { class: 'card cf-panel' }, el('h3', {}, 'Booking'),
-        el('div', {}, el('a', { href: '#/trip/' + encodeURIComponent(e.trip.slug) }, e.trip.name + ' →')),
-        e.also_on.map((t) => el('div', {}, el('a', { href: '#/trip/' + encodeURIComponent(t.slug) }, t.name + ' →'))),
-        e.seat ? el('div', { class: 'small' }, 'Seat ' + e.seat) : null,
-        bookedParts(e.depart_local) ? el('div', { class: 'small muted' }, 'Booked: departs ' + (bookedParts(e.depart_local).time || '—')
-          + (bookedParts(e.arrive_local) ? ', arrives ' + (bookedParts(e.arrive_local).time || '—') : '') + ' (local times)') : null)
-        : (e.manual ? el('div', { class: 'card cf-panel' }, el('h3', {}, 'Booking'), el('p', { class: 'muted' }, 'Added by hand — not on a trip.')) : null)));
+    el('div', { class: 'cf-panels' }, aircraftBlock(d, ap), eventsBlock(d, ap)));
+
+  const topbar = el('div', { class: 'cf-detail-bar' }, back, el('span', { class: 'spacer' }), refresh);
+  const grid = el('div', { class: 'cf-detail-grid' }, mainCol);
+  // Removal comes last, under both columns: the very bottom of the page.
+  const wrap = el('div', { class: 'cf-detail-wrap' }, topbar, grid, removeBlock(e, o));
+
+  detailSheet = bottomSheet(body, {
+    content: [leftCol],
+    peek: () => Math.min(200, (paxPass.offsetHeight || 120) + 12),
+  });
+  grid.prepend(detailSheet.node);
+  fill(body, wrap);
+  detailSheet.start();
+
   // Leaflet is fetched for this map only (perf pass, Dec 4)
   if (mapNode) loadLeaflet().then(() => { if (mapNode.isConnected) drawRouteMap(mapNode, d); }, () => {});
 }
@@ -791,16 +1321,12 @@ export function showFlightsClaude(rest) {
   teardownFlightsClaude();
   state.trip = null; state.slug = null;
   $('#crumb').textContent = 'Flights';
-  document.title = 'Wanderlost — Flights';
+  document.title = 'WanderLost — Flights';
   const app = $('#app');
-  app.className = 'page';
+  app.className = 'home-page';
   const m = /^flight\/(.+)$/.exec(rest || '');
-  if (!m) {
-    fill(app, el('p', { class: 'muted pad' }, 'Loading…'));
-    showList(rest === 'past' ? 'past' : 'upcoming');
-    return;
-  }
-  const body = el('div', { class: 'cf' });
-  fill(app, el('div', { class: 'page-head' }, el('h1', {}, 'Flights')), body);
-  showDetail(body, decodeURIComponent(m[1]));
+  const which = rest === 'past' ? 'past' : 'upcoming';
+  const initialKey = m ? decodeURIComponent(m[1]) : null;
+  fill(app, el('p', { class: 'muted pad' }, 'Loading…'));
+  showList(which, initialKey);
 }

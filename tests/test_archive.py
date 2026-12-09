@@ -370,7 +370,7 @@ class BadArchiveTests(ArchiveBase):
     def test_bad_trip_json(self):
         self.rejected(make_zip([("t/trip.json", b"{not json")]), "not valid JSON")
         self.rejected(make_zip([("t/trip.json", b"[1, 2]")]), "JSON object")
-        self.rejected(make_zip([("t/trip.json", b'{"name": "no format"}')]), "not a Wanderlost trip")
+        self.rejected(make_zip([("t/trip.json", b'{"name": "no format"}')]), "not a WanderLost trip")
         self.rejected(make_zip([("t/trip.json", trip_json(version=99))]), "version 99")
 
     def test_a_valid_trip_with_one_hostile_entry_is_refused_whole(self):

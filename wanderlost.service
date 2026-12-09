@@ -1,4 +1,4 @@
-# Wanderlost as a systemd *user* service. See README "Run as a service".
+# WanderLost as a systemd *user* service. See README "Run as a service".
 #
 # Install (as the user who owns the data):
 #   mkdir -p ~/.config/systemd/user
@@ -14,7 +14,7 @@
 # (chmod 600), not in this file.
 
 [Unit]
-Description=Wanderlost trip planner
+Description=WanderLost trip planner
 Documentation=file://%h/wanderlost/README.md
 
 [Service]

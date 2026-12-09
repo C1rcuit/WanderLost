@@ -278,3 +278,251 @@ export function sheetSide(e, side, ap) {
   if (!dep && s.baggage_claim) out.chips.push(['Baggage', String(s.baggage_claim)]);
   return out;
 }
+
+/* -- boarding-pass cards, phase timeline, and detail stats ------------------ */
+
+export const TRAVELER_CAPS = { name: 80, seat: 8, group: 16 };
+/** The server's cap on a confirmation code (flights.CONFIRMATION_CAP). */
+export const CONFIRMATION_CAP = 10;
+
+/** May `userId` edit `traveler` on `entry`? */
+export function canEditTraveler(entry, traveler, userId) {
+  if (!entry || !entry.tracked_id || !userId) return false;
+  if (entry.is_owner) return true;
+  return !!(traveler && traveler.user && traveler.user === userId);
+}
+
+/* -- the ticket rail: one boarding-pass ticket per traveler ---------------- */
+
+/** FNV-1a over a string: a small, stable hash (decoration only). */
+function hash32(str) {
+  let h = 0x811c9dc5;
+  for (const ch of String(str || '')) {
+    h ^= ch.codePointAt(0);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+
+/** How many avatar colours site CSS defines (.cf-av-0 … .cf-av-7). */
+export const AVATAR_COLOURS = 8;
+
+/** A traveler's stable avatar colour index: by account, else by name. */
+export function avatarColour(t) {
+  const key = (t && (t.user || t.name)) || '';
+  return hash32(key) % AVATAR_COLOURS;
+}
+
+/** Up to two initials from a name ("Ada King" -> "AK"); "?" when none. */
+export function initials(name) {
+  const words = String(name || '').trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return '?';
+  const first = Array.from(words[0])[0] || '';
+  const last = words.length > 1 ? Array.from(words[words.length - 1])[0] || '' : '';
+  return (first + last).toUpperCase() || '?';
+}
+
+/** Decorative barcode bars for a confirmation code: [{ w, g }] with bar
+ *  width w in 1..4 and the gap after it g in 1..3 (CSS units). Derived
+ *  deterministically from the code; it encodes nothing and is not scannable.
+ *  An empty code has no bars. */
+export function barcodeBars(code) {
+  const c = String(code || '').trim();
+  if (!c) return [];
+  const bars = [];
+  let h = hash32(c);
+  const n = 34;
+  for (let i = 0; i < n; i++) {
+    h = Math.imul(h ^ (h >>> 15), 0x2c1b3c6d) >>> 0;
+    h = (h ^ hash32(c[i % c.length] + i)) >>> 0;
+    bars.push({ w: 1 + (h % 4), g: 1 + ((h >>> 8) % 3) });
+  }
+  // Guard bars at both ends, as printed passes have.
+  bars[0] = { w: 2, g: 1 }; bars[n - 1] = { w: 2, g: 1 };
+  return bars;
+}
+
+/** Gate, terminal and aircraft facts for the stub a flight with no
+ *  travelers shows: [[label, value], …]. */
+export function stubFacts(e) {
+  const s = (e && e.snapshot) || {};
+  const out = [];
+  if (s.departure_terminal) out.push(['Terminal', s.departure_terminal]);
+  if (s.departure_gate) out.push(['Gate', s.departure_gate]);
+  if (s.arrival_terminal) out.push(['Arr terminal', s.arrival_terminal]);
+  if (s.arrival_gate) out.push(['Arr gate', s.arrival_gate]);
+  if (s.baggage_claim) out.push(['Baggage', s.baggage_claim]);
+  if (s.aircraft_type || s.tail) out.push(['Aircraft', [s.aircraft_type, s.tail].filter(Boolean).join(' · ')]);
+  if (e && e.seat) out.push(['Seat', e.seat]);
+  return out;
+}
+
+/** The shared-trip line under the tickets. */
+export function sharedNote(count) {
+  if (count === 2) return 'Both travelers’ seats — visible to everyone on the shared trip.';
+  if (count === 1) return 'This traveler’s seat — visible to everyone on the shared trip.';
+  return 'Every traveler’s seat — visible to everyone on the shared trip.';
+}
+
+/** May `userId` change the flight's confirmation code? (The server's rule:
+ *  the flight's owner, on a tracked record.) */
+export function canEditConfirmation(entry) {
+  return !!(entry && entry.tracked_id && entry.is_owner);
+}
+
+/** Everything the right-hand rail draws, as plain data: the header, one
+ *  ticket per traveler (or one stub when there are none), the flight-level
+ *  confirmation code and its bars (repeated on every ticket; absent when
+ *  there is no code), and the shared-trip note. */
+export function ticketRail(e, userId) {
+  const travelers = (e && e.travelers) || [];
+  const code = typeof (e && e.confirmation) === 'string' ? e.confirmation.trim() : '';
+  const flight = flightLabel(e || {});
+  return {
+    shared: !!(e && e.shared_trip),
+    flight,
+    confirmation: code || null,
+    bars: barcodeBars(code),
+    canEditCode: canEditConfirmation(e),
+    note: e && e.shared_trip && travelers.length ? sharedNote(travelers.length) : null,
+    tickets: travelers.map((t, idx) => ({
+      idx,
+      name: (t && t.name) || 'Traveler',
+      initials: initials(t && t.name),
+      colour: avatarColour(t),
+      seat: (t && t.seat) || '',
+      group: (t && t.group) || '',
+      editable: canEditTraveler(e, t, userId),
+    })),
+    stub: travelers.length ? null : stubFacts(e),
+  };
+}
+
+/** Flight progress 0..1 from snapshot/times at `now` (ms). */
+export function flightProgress(e, now, tzOf) {
+  const s = (e && e.snapshot) || {};
+  if (s.status === 'cancelled' || s.status === 'diverted') return 0;
+  if (s.status === 'arrived' || s.actual_arrival) return 1;
+  if (s.status === 'enroute' || (s.actual_departure && !s.actual_arrival)) {
+    if (typeof s.progress_percent === 'number' && !isNaN(s.progress_percent)) {
+      return Math.max(0.04, Math.min(0.96, s.progress_percent / 100));
+    }
+    const { dep, arr } = bestTimes(e, tzOf || (() => null));
+    if (dep != null && arr != null && arr > dep) {
+      return Math.max(0.04, Math.min(0.96, (now - dep) / (arr - dep)));
+    }
+    return 0.5;
+  }
+  return 0;
+}
+
+/** Card status pill: Scheduled | Boarding | En route | Landed | Delayed | Cancelled | Diverted. */
+export function cardStatusInfo(e, now, tzOf, today) {
+  const s = (e && e.snapshot) || {};
+  const tz = tzOf || (() => null);
+  const { dep } = bestTimes(e, tz);
+  const arrDelay = minutesBetween(s.scheduled_arrival, s.actual_arrival || s.estimated_arrival);
+  const depDelay = minutesBetween(s.scheduled_departure, s.actual_departure || s.estimated_departure);
+  if (s.status === 'cancelled') return { label: 'Cancelled', tone: 'bad' };
+  if (s.status === 'diverted') return { label: 'Diverted', tone: 'bad' };
+  if (s.status === 'arrived' || s.actual_arrival) {
+    if (arrDelay != null && arrDelay >= LATE) return { label: 'Landed · ' + fmtMinutes(arrDelay) + ' late', tone: 'warn' };
+    return { label: 'Landed', tone: 'ok' };
+  }
+  if (s.status === 'enroute' || (s.actual_departure && !s.actual_arrival)) {
+    if (arrDelay != null && arrDelay >= LATE) return { label: 'En route · ' + fmtMinutes(arrDelay) + ' late', tone: 'warn' };
+    return { label: 'En route', tone: 'live' };
+  }
+  if (depDelay != null && depDelay >= LATE) return { label: 'Delayed ' + fmtMinutes(depDelay), tone: 'warn' };
+  if (!e.snapshot && today && isPast(e, today)) return { label: 'Past', tone: 'plain' };
+  const until = dep != null ? (dep - now) / 60000 : null;
+  if (until != null && until <= 45 && until >= -15 && e.snapshot) return { label: 'Boarding', tone: 'live' };
+  return { label: 'Scheduled', tone: e.snapshot ? 'ok' : 'plain' };
+}
+
+/** Six-phase timeline: Scheduled -> Boarding -> Departed -> En route -> Landing -> Arrived. */
+export function flightPhaseStates(e, now, tzOf) {
+  const s = (e && e.snapshot) || {};
+  const tz = tzOf || (() => null);
+  const { dep, arr } = bestTimes(e, tz);
+  const fmt = (iso, code) => { const p = zonedParts(iso, tz(code)); return p ? p.time : ''; };
+  const schedDep = fmt(s.scheduled_departure, e.origin) || (bookedParts(e.depart_local) || {}).time || '';
+  const actDep = fmt(s.actual_departure, e.origin);
+  const estArr = fmt(s.actual_arrival || s.estimated_arrival || s.scheduled_arrival, e.destination)
+    || (bookedParts(e.arrive_local) || {}).time || '';
+  const gate = s.departure_gate ? 'Gate ' + s.departure_gate : '';
+  const arrGate = s.arrival_gate ? 'Gate ' + s.arrival_gate : '';
+  const names = ['Scheduled', 'Boarding', 'Departed', 'En route', 'Landing', 'Arrived'];
+  let states, details;
+  if (s.status === 'cancelled') {
+    states = ['done', 'cancelled', 'cancelled', 'cancelled', 'cancelled', 'cancelled'];
+    details = [schedDep, 'Cancelled', '', '', '', ''];
+  } else if (s.status === 'arrived' || s.actual_arrival) {
+    states = ['done', 'done', 'done', 'done', 'done', 'done'];
+    details = [schedDep, gate, actDep, e.miles != null ? fmtMiles(e.miles) : '', arrGate, estArr];
+  } else if (s.status === 'enroute' || (s.actual_departure && !s.actual_arrival)) {
+    const left = arr != null ? (arr - now) / 60000 : null;
+    const landing = left != null && left <= 30;
+    states = ['done', 'done', 'done', landing ? 'done' : 'active', landing ? 'active' : 'pending', 'pending'];
+    details = [schedDep, gate, actDep, left != null && left > 0 ? fmtCountdown(left) + ' left' : '', estArr, estArr];
+  } else {
+    const until = dep != null ? (dep - now) / 60000 : null;
+    const boarding = until != null && until <= 45 && until >= -15 && !!e.snapshot;
+    states = [boarding ? 'done' : 'active', boarding ? 'active' : 'pending', 'pending', 'pending', 'pending', 'pending'];
+    details = [schedDep, gate, '', '', '', estArr];
+  }
+  return names.map((label, i) => ({ key: label.toLowerCase().replace(/\s+/g, '-'), label, state: states[i], detail: details[i] }));
+}
+
+/** Live-style stat tiles for the detail hero. */
+export function flightStatTiles(e, now, tzOf, today) {
+  const s = (e && e.snapshot) || {};
+  const tz = tzOf || (() => null);
+  const { dep, arr } = bestTimes(e, tz);
+  const card = cardStatusInfo(e, now, tz, today);
+  const st = flightStatus(e, now, tz, today);
+  const mins = flightMinutes(e, tz);
+  const out = [{
+    key: 'status', label: 'Status', value: card.label,
+    sub: st.label !== card.label ? st.label : '', tone: card.tone,
+  }];
+  if ((s.status === 'enroute' || (s.actual_departure && !s.actual_arrival)) && dep != null && arr != null) {
+    const elapsed = Math.max(0, Math.round((now - dep) / 60000));
+    const rem = Math.max(0, Math.round((arr - now) / 60000));
+    const pct = Math.round(flightProgress(e, now, tz) * 100);
+    out.push({
+      key: 'elapsed', label: 'Elapsed / Remaining',
+      value: fmtMinutes(elapsed) + ' / ' + (rem > 0 ? fmtMinutes(rem) : '0m'),
+      sub: pct + '% complete', tone: card.tone,
+    });
+  } else if (dep != null && now < dep && s.status !== 'cancelled' && s.status !== 'arrived') {
+    out.push({
+      key: 'countdown', label: 'Departs in',
+      value: fmtCountdown((dep - now) / 60000),
+      sub: mins != null ? fmtMinutes(mins) + ' flight' : '', tone: null,
+    });
+  } else {
+    out.push({
+      key: 'duration', label: 'Flight time',
+      value: mins != null ? fmtMinutes(mins) : '—',
+      sub: e.miles != null ? fmtMiles(e.miles) : '', tone: null,
+    });
+  }
+  out.push({
+    key: 'distance', label: 'Distance',
+    value: e.miles != null ? fmtMiles(e.miles) : '—',
+    sub: [e.origin, e.destination].filter(Boolean).join(' → '), tone: null,
+  });
+  const pos = s.last_position || {};
+  const alt = s.altitude ?? pos.altitude;
+  const spd = s.groundspeed ?? s.speed ?? pos.groundspeed;
+  if (alt != null || spd != null) {
+    const parts = [];
+    if (alt != null && !isNaN(Number(alt))) parts.push(Math.round(Number(alt)).toLocaleString('en-US') + ' ft');
+    if (spd != null && !isNaN(Number(spd))) parts.push(Math.round(Number(spd)) + ' kt');
+    if (parts.length) {
+      out.push({ key: 'telemetry', label: 'Altitude / Speed', value: parts.join(' · '), sub: s.tail || '', tone: 'live' });
+    }
+  }
+  return out;
+}

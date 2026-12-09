@@ -219,7 +219,7 @@ def find_root(files):
             _fail("this looks like a full backup, not a trip export: restore it by unpacking it as the "
                   "data directory (see README), or export single trips to import them")
         _fail("no trip.json at the top of the archive (or in its single top folder): "
-              "this is not a Wanderlost trip export")
+              "this is not a WanderLost trip export")
     _fail("the archive holds more than one trip.json; import one trip at a time")
 
 
@@ -265,11 +265,11 @@ def check_trip_json(raw):
     if not isinstance(data, dict):
         _fail("trip.json in the archive must hold a JSON object")
     if data.get("format") != FORMAT_NAME:
-        _fail("trip.json in the archive is not a Wanderlost trip (format %r, expected %r)"
+        _fail("trip.json in the archive is not a WanderLost trip (format %r, expected %r)"
               % (str(data.get("format"))[:40], FORMAT_NAME))
     version = data.get("version", FORMAT_VERSION)
     if not isinstance(version, int) or isinstance(version, bool) or version > FORMAT_VERSION:
-        _fail("trip.json in the archive is format version %r; this Wanderlost reads version %d or older"
+        _fail("trip.json in the archive is format version %r; this WanderLost reads version %d or older"
               % (version, FORMAT_VERSION))
     try:
         trip, _ = normalise(data)  # the store's own checks and coercions
@@ -434,7 +434,7 @@ def _flights_root(files):
     if any(parts[-1] == "trip.json" for _, parts in files):
         _fail("this is a trip export or a full backup, not a flights export: "
               "import trips from the trips list")
-    _fail("no manifest.json in the archive: this is not a Wanderlost flights export")
+    _fail("no manifest.json in the archive: this is not a WanderLost flights export")
 
 
 def _read_capped(zf, info, cap, budget):
@@ -464,12 +464,14 @@ def check_flight_record(raw, stem):
     # the id inside matches (FlightStore.get).
     if fid != stem or not FLIGHT_ID_RE.match(fid) or not FLIGHT_DATE_RE.match(date):
         return None
-    for k in ("history", "events"):
+    for k in ("history", "events", "travelers"):
         if rec.get(k) is not None and not isinstance(rec[k], list):
             return None
     for k in ("snapshot", "trip"):
         if rec.get(k) is not None and not isinstance(rec[k], dict):
             return None
+    if rec.get("confirmation") is not None and not isinstance(rec["confirmation"], str):
+        return None
     return rec
 
 
@@ -529,10 +531,10 @@ def import_flights(fstore, zip_path, owner, max_total, is_known=None):
             except (ValueError, UnicodeDecodeError):
                 manifest = None
             if not isinstance(manifest, dict) or manifest.get("format") != FLIGHTS_FORMAT:
-                _fail("manifest.json does not describe a Wanderlost flights export")
+                _fail("manifest.json does not describe a WanderLost flights export")
             version = manifest.get("version")
             if not isinstance(version, int) or isinstance(version, bool) or version > FLIGHTS_VERSION:
-                _fail("this flights export is format version %r; this Wanderlost reads version %d or older"
+                _fail("this flights export is format version %r; this WanderLost reads version %d or older"
                       % (version, FLIGHTS_VERSION))
             valid, rejected = [], 0
             for info, stem in records:

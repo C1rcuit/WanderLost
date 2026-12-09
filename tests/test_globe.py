@@ -168,6 +168,15 @@ class GlobePageTests(unittest.TestCase):
         self.assertIn("spin: !focus", self.home)                          # on a trip: still, facing it
         self.assertIn("mode: 'home'", self.home)
 
+    def test_opening_frame_wiring(self):
+        # Home: the desktop fill rule; Flights: zoom as before, centre beside the list panel.
+        self.assertIn("mode: 'home', spin: !focus, fillDesktop: true,", self.home)
+        self.assertIn("padding: () => (isPhone() ? null : tilePadding(node)),", self.flights)
+        self.assertNotIn("fillDesktop", self.flights)
+        self.assertIn("? openZoom(node.clientWidth, node.clientHeight, opts.view.zoom, opts.view.center[1], pad)", self.globe)
+        self.assertIn(": fitZoom(node.clientWidth, node.clientHeight, opts.view.zoom, opts.view.center[1]),", self.globe)
+        self.assertIn("if (pad) map.jumpTo({ center: opts.view.center, padding: pad });", self.globe)
+
     def test_spin_rules(self):
         self.assertIn("for (const ev of ['mousedown', 'touchstart', 'wheel', 'dragstart']) map.on(ev, stopSpin);", self.globe)
         self.assertIn("prefers-reduced-motion: reduce", self.globe)
@@ -285,6 +294,29 @@ print(JSON.stringify({ home: G.HOME_VIEW, near: G.tripFocus(near), wide: G.tripF
         self.assertLess(phone, 1.7)                                    # a phone sees the whole globe
         self.assertLess(north, phone)                                  # the globe grows away from the equator
         self.assertEqual(blank, 1.7)
+
+    def test_desktop_opening_zoom(self):
+        """Home on a desktop opens tighter (owner, Dec 9); phones are unchanged."""
+        out = self.run_logic("""
+const sizes = [[390, 690], [430, 900], [844, 390], [900, 700], [1920, 1000], [2560, 1360], [3840, 2100], [1280, 720]];
+print(JSON.stringify({
+  narrow: sizes.slice(0, 4).map(([w, h]) => [G.openZoom(w, h, 1.7, 32), G.fitZoom(w, h, 1.7, 32)]),
+  desk: sizes.slice(4).map(([w, h]) => G.openZoom(w, h, 1.7, 32)),
+  padded: G.openZoom(1920, 1000, 1.7, 32, { left: 750, right: 60, top: 30, bottom: 30 }),
+  tiny: G.openZoom(1920, 300, 1.7, 32, { left: 1800 }),
+  min: G.DESKTOP_MIN_WIDTH,
+}));
+""")
+        for opened, phone in out["narrow"]:
+            self.assertEqual(opened, phone)                            # 900px and under: exactly as before
+        self.assertEqual(out["min"], 901)
+        hd, qhd, uhd, small = out["desk"]
+        self.assertGreater(hd, 2.2)                                    # noticeably tighter than 1.7
+        self.assertGreater(qhd, hd)                                    # and grows with the screen
+        self.assertGreater(uhd, qhd)
+        self.assertGreater(small, 1.7)
+        self.assertLess(out["padded"], hd)                             # a panel leaves less to fill
+        self.assertGreaterEqual(out["tiny"], 0)                        # never further out than fitZoom
 
     def test_pins(self):
         out = self.run_logic("""

@@ -463,7 +463,7 @@ PAGE = """<!doctype html>
 <p class="sv-banner">A read-only copy of this trip, shared with you by its owner. It may change or stop working at any time.</p>
 %(sections)s
 </main>
-<footer class="sv-foot">Shared from Wanderlost</footer>
+<footer class="sv-foot">Shared from WanderLost</footer>
 %(leaflet_js)s
 <script src="/s/_/share.js"></script>
 </body>

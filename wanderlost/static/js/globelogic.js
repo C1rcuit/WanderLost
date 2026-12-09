@@ -26,6 +26,32 @@ export function fitZoom(width, height, zoom, lat = 0) {
   return Math.min(zoom, Math.log2((side * 0.9 * Math.PI * c) / 512));
 }
 
+/** Above this map width (CSS px; the layout's own 900px narrow breakpoint)
+ *  the globe opens on the desktop rule below; at or under it, fitZoom as
+ *  always (phones, portrait or landscape, keep their opening frame). */
+export const DESKTOP_MIN_WIDTH = 901;
+/** On a desktop the globe opens filling the shorter side of the map's
+ *  visible area (owner, Dec 9: 1.7 left it small in empty space at 1080p,
+ *  1440p and 4K). */
+export const DESKTOP_FILL = 1.0;
+
+/** The zoom to open at in a map box of width x height: fitZoom's on a
+ *  narrow box; on a desktop the zoom at which the globe spans DESKTOP_FILL
+ *  of the shorter side of the visible part (the box less `pad`, the
+ *  {left, right, top, bottom} the camera keeps clear), never further out
+ *  than fitZoom would open. */
+export function openZoom(width, height, zoom, lat = 0, pad = null) {
+  const narrow = fitZoom(width, height, zoom, lat);
+  if (!(width >= DESKTOP_MIN_WIDTH)) return narrow;
+  const p = pad || {};
+  const w = width - (p.left || 0) - (p.right || 0);
+  const h = height - (p.top || 0) - (p.bottom || 0);
+  const side = Math.min(w, h);
+  if (!(side > 0)) return narrow;
+  const c = Math.max(0.2, Math.cos(rad(Math.min(85, Math.abs(lat)))));
+  return Math.max(narrow, Math.log2((side * DESKTOP_FILL * Math.PI * c) / 512));
+}
+
 /** The prototype's space and atmosphere around the globe. */
 export const SKY = {
   'sky-color': '#0b1026',

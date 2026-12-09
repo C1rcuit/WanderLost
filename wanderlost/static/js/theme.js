@@ -302,7 +302,7 @@ function appearancePane() {
     segmented('Dark palette', Object.entries(DARK_PALETTES), theme.dark, (v) => save({ dark: v })),
     el('div', { class: 'setting' }, el('span', { class: 'setting-label' }, 'Accent'),
       el('div', { class: 'accent-row' }, swatchRow, el('label', { class: 'small muted accent-custom' }, 'Custom ', picker))),
-    el('p', { class: 'small muted' }, 'Saved for everyone who uses this Wanderlost (in the data folder\'s settings.json). ',
+    el('p', { class: 'small muted' }, 'Saved for everyone who uses this WanderLost (in the data folder\'s settings.json). ',
       'System mode follows this device\'s light or dark setting.'),
     el('h4', { class: 'form-heading' }, 'Layout'),
     phoneLayout(),

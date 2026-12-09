@@ -229,7 +229,24 @@ class SyncTests(unittest.TestCase):
         recs = fs.list()
         self.assertEqual([r["ident"] for r in recs], ["AAL101"])
         self.assertEqual(recs[0]["trip"]["slug"], trip["slug"])
+        self.assertEqual(recs[0]["travelers"], [])
         self.assertEqual(flights.sync_from_trips(store, fs, now=NOW.isoformat()), 0)
+
+    def test_traveler_field_validation_and_trimming(self):
+        self.assertEqual(
+            flights.clean_traveler_fields({"user": None, "name": "  Ada  ", "seat": " 12A ", "group": " Group 1 "}),
+            {"user": None, "name": "Ada", "seat": "12A", "group": "Group 1"},
+        )
+        for bad in (
+            "not-an-object",
+            {"user": 123, "name": "Ada", "seat": "", "group": ""},
+            {"user": None, "name": 123, "seat": "", "group": ""},
+            {"user": None, "name": "x" * 81, "seat": "", "group": ""},
+            {"user": None, "name": "Ada", "seat": "123456789", "group": ""},
+            {"user": None, "name": "Ada", "seat": "1A", "group": "g" * 17},
+        ):
+            with self.assertRaises(ValueError):
+                flights.clean_traveler_fields(bad)
 
 
 class RefreshTests(unittest.TestCase):
@@ -674,8 +691,9 @@ class FlightsVisibilityTests(unittest.TestCase):
     def test_writes_stay_admin_only(self):
         s, _ = self.base.call(self.olive, "POST", "/api/flights/AAL101-2030-06-01/refresh")
         self.assertEqual(s, 403)
+        # Removal is the owner's (2026-12-09); a flight Nora cannot see is a 404.
         s, _ = self.base.call(self.nora, "DELETE", "/api/flights/DAL9-2030-07-01")
-        self.assertEqual(s, 403)
+        self.assertEqual(s, 404)
 
     def test_an_impossible_date_is_refused(self):
         s, d = self.base.call(self.admin, "POST", "/api/flights",

@@ -1,4 +1,4 @@
-"""The built-in scheduler: background jobs that keep Wanderlost current on its own.
+"""The built-in scheduler: background jobs that keep WanderLost current on its own.
 
 One daemon thread in the server process wakes every POLL seconds and starts
 each enabled job that is due, in a thread of its own. No cron, inside or

@@ -39,7 +39,7 @@ export async function showTrips() {
   teardownMap();
   state.trip = null; state.slug = null;
   $('#crumb').textContent = '';
-  document.title = 'Wanderlost';
+  document.title = 'WanderLost';
   const app = $('#app');
   app.className = 'page';
   let trips;

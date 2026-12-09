@@ -257,6 +257,17 @@ class FlightStore:
             self.put(rec)
             return True
 
+    def update(self, rec):
+        """Write `rec` back only while its file still exists: a lookup that
+        finishes after the flight was removed must not bring it back.
+        True when written."""
+        path = self._path(rec.get("id"))
+        with _LOCK:
+            if not path or not os.path.isfile(path):
+                return False
+            self.put(rec)
+            return True
+
     def delete(self, fid):
         path = self._path(fid)
         with _LOCK:
@@ -312,6 +323,61 @@ class FlightStore:
             return None
 
 
+TRAVELER_CAPS = (("name", 80), ("seat", 8), ("group", 16))
+
+
+def clean_traveler_fields(entry):
+    """Validate and trim one traveler entry -> {user, name, seat, group}.
+    Raises ValueError on any invalid field or type."""
+    if not isinstance(entry, dict):
+        raise ValueError("each traveler must be an object")
+    uid = entry.get("user")
+    if uid is not None and (not isinstance(uid, str) or not uid.strip()):
+        raise ValueError("traveler user must be null or an account id")
+    uid = uid.strip() if uid is not None else None
+    out = {"user": uid}
+    for field, cap in TRAVELER_CAPS:
+        val = entry.get(field)
+        if not isinstance(val, str):
+            raise ValueError("traveler %s must be a string" % field)
+        val = val.strip()
+        if len(val) > cap:
+            raise ValueError("traveler %s must be at most %d characters" % (field, cap))
+        out[field] = val
+    return out
+
+
+def clean_stored_traveler(entry):
+    """Normalise a stored traveler entry for read/compare without rewriting."""
+    if not isinstance(entry, dict):
+        return {"user": None, "name": "", "seat": "", "group": ""}
+    uid = entry.get("user")
+    return {
+        "user": uid if isinstance(uid, str) and uid else None,
+        "name": str(entry.get("name") or "").strip(),
+        "seat": str(entry.get("seat") or "").strip(),
+        "group": str(entry.get("group") or "").strip(),
+    }
+
+
+CONFIRMATION_CAP = 10
+CONFIRMATION_RE = re.compile(r"[A-Z0-9-]*\Z")
+
+
+def clean_confirmation(value):
+    """Validate a booking confirmation code -> trimmed, upper-cased string
+    ("" clears it). Raises ValueError when it is not a string, longer than
+    CONFIRMATION_CAP, or holds anything but A-Z, 0-9 and '-'."""
+    if not isinstance(value, str):
+        raise ValueError("confirmation must be a string")
+    code = value.strip().upper()
+    if len(code) > CONFIRMATION_CAP:
+        raise ValueError("confirmation must be at most %d characters" % CONFIRMATION_CAP)
+    if not CONFIRMATION_RE.match(code):
+        raise ValueError("confirmation may hold only letters, digits and '-'")
+    return code
+
+
 def new_record(ident, date, airline="", flight_number="", origin="", destination="",
                trip=None, manual=False, now=None):
     return {
@@ -322,6 +388,7 @@ def new_record(ident, date, airline="", flight_number="", origin="", destination
         "created_at": now, "last_checked": None, "lookup_error": None,
         "lookup_note": None,
         "snapshot": None, "history": [], "events": [],
+        "travelers": [], "confirmation": "",
     }
 
 
@@ -399,11 +466,9 @@ def hand_snapshot(record, dep_utc, arr_utc, now):
     return snap
 
 
-def sync_from_trips(store, fstore, now=None):
-    """Auto-register a tracked flight for every trip flight record that
-    carries a flight number. Idempotent: existing records (and their
-    snapshots) are left exactly as they are. Returns how many were added."""
-    added = 0
+def _trip_flights(store):
+    """(slug, trip flight, shared id) for every trip flight with a flight
+    number and a departure date."""
     for summary in store.list_trips():
         slug = summary.get("slug")
         if not slug:
@@ -415,17 +480,31 @@ def sync_from_trips(store, fstore, now=None):
         for f in trip.get("flights") or []:
             ident = build_ident(f.get("airline"), f.get("flight_number"))
             date = (f.get("depart") or "")[:10]
-            if not ident or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
-                continue
-            fid = flight_id(ident, date)
-            if fstore.get(fid):
-                continue
-            fstore.put(new_record(
-                ident, date, airline=f.get("airline") or "",
-                flight_number=f.get("flight_number") or "",
-                origin=f.get("from_airport") or "", destination=f.get("to_airport") or "",
-                trip={"slug": slug, "flight_id": f.get("id")}, now=now))
-            added += 1
+            if ident and re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+                yield slug, f, flight_id(ident, date)
+
+
+def on_a_trip(store, fid):
+    """Does some trip still carry flight `fid` (IDENT-DATE)? Then
+    sync_from_trips would register its shared record again."""
+    return any(sid == fid for _slug, _f, sid in _trip_flights(store))
+
+
+def sync_from_trips(store, fstore, now=None):
+    """Auto-register a tracked flight for every trip flight record that
+    carries a flight number. Idempotent: existing records (and their
+    snapshots) are left exactly as they are. Returns how many were added."""
+    added = 0
+    for slug, f, fid in _trip_flights(store):
+        if fstore.get(fid):
+            continue
+        fstore.put(new_record(
+            build_ident(f.get("airline"), f.get("flight_number")), f["depart"][:10],
+            airline=f.get("airline") or "",
+            flight_number=f.get("flight_number") or "",
+            origin=f.get("from_airport") or "", destination=f.get("to_airport") or "",
+            trip={"slug": slug, "flight_id": f.get("id")}, now=now))
+        added += 1
     return added
 
 
@@ -775,14 +854,15 @@ def _pick_instance(flights, date):
 def refresh_record(fstore, provider, record, now):
     """Look a flight up once and fold the result in. Returns
     (lookups_used, message). The record is saved either way (a failed
-    lookup still records when it was tried and what came back)."""
+    lookup still records when it was tried and what came back), unless it
+    was removed meanwhile: FlightStore.update never brings it back."""
     state = window_state(record["date"], now)
     if state is not None:
         note = window_note(state)
         if record.get("lookup_error") is not None or record.get("lookup_note") != note:
             record["lookup_error"] = None
             record["lookup_note"] = note
-            fstore.put(record)
+            fstore.update(record)
         return 0, note
     today = now.date().isoformat()
     # Every lookup is claimed against the caps before it is sent (see
@@ -800,13 +880,13 @@ def refresh_record(fstore, provider, record, now):
         if record.get("lookup_error") is not None or record.get("lookup_note") != note:
             record["lookup_error"] = None
             record["lookup_note"] = note
-            fstore.put(record)
+            fstore.update(record)
         return used, note
     if kind != "ok":
         record["last_checked"] = at
         record["lookup_error"] = payload
         record["lookup_note"] = None
-        fstore.put(record)
+        fstore.update(record)
         return used, payload
     snap = payload
     # The inbound chain, one level, only when it can still change plans:
@@ -832,7 +912,7 @@ def refresh_record(fstore, provider, record, now):
             snap[k] = prev.get(k)
     events = apply_snapshot(record, snap, at)
     record["aeroapi_at"] = at   # authoritative data: see superseding()
-    fstore.put(record)
+    fstore.update(record)
     if events:
         return used, "updated: " + ", ".join(sorted({e["field"] for e in events}))
     return used, "no change"
@@ -866,6 +946,8 @@ def watch(fstore, provider, now, sync=None):
             break
         if not is_due(rec, now):
             continue
+        if fstore.get(rec["id"]) is None:
+            continue   # removed since this pass listed it: spend no lookup on it
         used, msg = refresh_record(fstore, provider, rec, now)
         used_total += used
         checked += 1

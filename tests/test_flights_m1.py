@@ -236,6 +236,120 @@ class HandAddTests(M1Base):
         self.assertEqual((s, d["already_tracked"], d["from_trip"]), (200, True, True))
 
 
+class RemoveFlightTests(M1Base):
+    """DELETE /api/flights/<id> (2026-12-09): an account removes its own
+    tracked flights; another account's look like missing ones (M1/L2)."""
+
+    def hand_add(self, cookie, user, flight="UA 5", date="2030-08-01"):
+        fid = self.a.ok(cookie, "POST", "/api/flights", {"flight": flight, "date": date}, 201)["flight"]["id"]
+        self.assertEqual(fid, self.own(flights.base_id(fid), user))
+        return fid
+
+    def get_trip(self, cookie, slug):
+        d = self.a.ok(cookie, "GET", "/api/trips/" + slug)
+        return d.get("trip", d)
+
+    def test_the_owner_removes_their_own_flight(self):
+        fid = self.hand_add(self.alice, self.alice_u)
+        self.assertTrue(self.entry(self.alice, fid)["can_remove"])
+        out = self.a.ok(self.alice, "DELETE", "/api/flights/" + fid)
+        self.assertEqual(out, {"ok": True, "deleted": fid})
+        self.assertFalse(os.path.exists(self.path(fid)))
+        self.assertIsNone(self.entry(self.alice, fid))
+        self.assertEqual(self.a.ok(self.alice, "GET", "/api/flights")["flights"], [])
+        s, _ = self.a.call(self.alice, "DELETE", "/api/flights/" + fid)
+        self.assertEqual(s, 404)                                # already gone: a clean 404
+
+    def test_another_account_cannot_remove_it_and_learns_nothing(self):
+        fid = self.hand_add(self.alice, self.alice_u)
+        slug = self.trip(self.alice)
+        self.trip_flight(self.alice, slug, "AA", "101", "2030-06-01T14:00")
+        self.log(self.alice)
+        before = {f: read(self.path(f)) for f in (fid, "AAL101-2030-06-01")}
+        s_unknown, d_unknown = self.a.call(self.mallory, "DELETE", "/api/flights/ZZZ9-2030-01-01")
+        self.assertEqual(s_unknown, 404)
+        for f in before:
+            s, d = self.a.call(self.mallory, "DELETE", "/api/flights/" + f)
+            self.assertEqual((s, d), (s_unknown, d_unknown))   # the same answer as a missing id
+        for f, raw in before.items():
+            self.assertEqual(read(self.path(f)), raw)
+        self.assertTrue(self.entry(self.alice, fid))
+
+    def test_unknown_or_malformed_ids_are_a_404(self):
+        for fid in ("NOPE1-2030-01-01", "_usage", "-x", "a%2F..%2Fx"):
+            s, d = self.a.call(self.alice, "DELETE", "/api/flights/" + fid)
+            self.assertEqual(s, 404, (fid, d))
+
+    def test_a_flight_a_trip_carries_is_removed_from_the_trip_not_here(self):
+        slug = self.trip(self.alice)
+        self.trip_flight(self.alice, slug, "AA", "101", "2030-06-01T14:00")
+        e = self.entry(self.alice, "AAL101-2030-06-01")
+        self.assertEqual((e["trip"]["slug"], e["can_remove"]), (slug, False))
+        raw = read(self.path("AAL101-2030-06-01"))
+        trip_before = self.get_trip(self.alice, slug)
+        s, d = self.a.call(self.alice, "DELETE", "/api/flights/AAL101-2030-06-01")
+        self.assertEqual(s, 409, d)
+        self.assertEqual(d["error"],
+                         "this flight is part of a trip: remove the flight from the trip to remove it here")
+        # The list gives the trip flight's owner that guidance on Remove.
+        self.assertEqual(e["remove_note"], d["error"])
+        self.assertEqual(read(self.path("AAL101-2030-06-01")), raw)
+        self.assertEqual(self.get_trip(self.alice, slug)["flights"], trip_before["flights"])
+
+    def test_once_off_its_trip_the_shared_record_can_be_removed_cleanly(self):
+        slug = self.trip(self.alice)
+        self.trip_flight(self.alice, slug, "AA", "101", "2030-06-01T14:00")
+        self.log(self.alice)
+        item = self.get_trip(self.alice, slug)["flights"][0]["id"]
+        self.a.ok(self.alice, "DELETE", "/api/trips/%s/items/%s" % (slug, item))
+        # The trip no longer carries it; the record stays, linked, until removed.
+        e = self.entry(self.alice, "AAL101-2030-06-01")
+        self.assertEqual((e["trip"], e["tracked_id"], e["can_remove"]), (None, "AAL101-2030-06-01", True))
+        s, _ = self.a.call(self.mallory, "DELETE", "/api/flights/AAL101-2030-06-01")
+        self.assertEqual(s, 404)
+        self.a.ok(self.alice, "DELETE", "/api/flights/AAL101-2030-06-01")
+        self.assertIsNone(self.entry(self.alice, "AAL101-2030-06-01"))
+        self.assertIsNone(self.fs.get("AAL101-2030-06-01"))    # not registered again by the reads
+        trip = self.get_trip(self.alice, slug)
+        self.assertEqual((trip["flights"], trip["name"]), ([], "Fictional trip"))
+
+    def test_an_own_record_linked_to_a_trip_is_removed_and_the_trip_is_untouched(self):
+        slug = self.trip(self.alice)
+        self.trip_flight(self.alice, slug, "AA", "101", "2030-06-01T14:00")
+        self.log(self.alice)
+        # An own record still carrying a trip link (imports drop the link
+        # now; older records may keep one), written as the store holds it.
+        fid = self.own("BAW1-2030-09-01", self.alice_u)
+        rec = flights.new_record("BAW1", "2030-09-01", airline="BA", flight_number="1",
+                                 trip={"slug": slug, "flight_id": "fictional"})
+        rec.update(id=fid, owner=self.alice_u["id"], source="import")
+        self.fs.put(rec)
+        trip_before = self.get_trip(self.alice, slug)
+        self.assertTrue(self.entry(self.alice, fid)["can_remove"])
+        self.a.ok(self.alice, "DELETE", "/api/flights/" + fid)
+        self.assertIsNone(self.fs.get(fid))
+        self.assertEqual(self.get_trip(self.alice, slug)["flights"], trip_before["flights"])
+        self.assertIsNotNone(self.fs.get("AAL101-2030-06-01"))
+
+    def test_a_watch_pass_survives_a_flight_removed_mid_lookup(self):
+        fid = self.hand_add(self.alice, self.alice_u, date="2030-06-01")
+        fs = self.fs
+        calls = []
+
+        class Removing:
+            def lookup(self, ident, date, now=None):
+                calls.append(ident)
+                fs.delete(fid)                                  # removed while the lookup runs
+                return "error", "fictional upstream error"
+
+        status, _ = flights.watch(fs, Removing(), NOW)
+        self.assertEqual((status, calls), ("ok", ["UAL5"]))
+        self.assertIsNone(fs.get(fid))                          # not written back
+        calls.clear()
+        self.assertEqual(flights.watch(fs, Removing(), NOW)[0], "ok")
+        self.assertEqual(calls, [])                             # and not looked up again
+
+
 class AeroApiMergeTests(M1Base):
     def provider(self, t):
         return flights.FlightAwareProvider("test-key", http_get=t)

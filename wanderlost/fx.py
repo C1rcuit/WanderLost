@@ -1,7 +1,7 @@
 """Exchange rates: the ECB daily reference rates, cached in DATA_DIR.
 
 The European Central Bank publishes about 30 rates against the euro each
-working day (around 16:00 CET), as keyless XML. Wanderlost keeps the last
+working day (around 16:00 CET), as keyless XML. WanderLost keeps the last
 good table in DATA_DIR/fx-rates.json:
 
     {"base": "EUR", "date": "2026-12-02", "fetched_at": "2026-12-02T15:10:04+00:00",

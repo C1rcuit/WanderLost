@@ -1,4 +1,4 @@
-/* Wanderlost styles, built on design tokens.
+/* WanderLost styles, built on design tokens.
  *
  * Palettes set the base tokens on <html> through data-theme; everything else
  * (gradients, tints, hover states) is derived from them, so a custom accent
@@ -163,8 +163,13 @@ a.btn { display: inline-block; text-decoration: none; } /* download links drawn 
 .cf-row-main { display: grid; gap: 2px; min-width: 0; flex: 1; }
 .cf-row-route { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 1.1rem; }
 .cf-plane { color: var(--muted); font-size: .9rem; }
-.cf-panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; margin: 14px 0; align-items: start; }
-.cf-panel { display: block; min-width: 0; }
+.cf-panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 14px; margin: 14px 0; align-items: start; }
+/* The detail panels are also .card, whose generic rule (display: flex, a
+   row; later in this file, same specificity) used to win: every child sat
+   side by side in one unwrapped row and, as flex items with min-width:
+   auto, could not shrink, so values ran past the border. Two classes beat
+   .card; min-width: 0 and overflow-wrap keep long values inside. */
+.card.cf-panel { display: block; min-width: 0; overflow-wrap: anywhere; }
 .cf-panel h3 { margin: 0 0 8px; font-size: 1rem; }
 .cf-panel h4 { margin: 12px 0 4px; font-size: .9rem; }
 .cf-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
@@ -181,16 +186,16 @@ a.btn { display: inline-block; text-decoration: none; } /* download links drawn 
 .cf-right { text-align: right; }
 .cf-hero-mid { display: grid; justify-items: center; text-align: center; gap: 2px; min-width: 0; }
 .cf-line { width: 100%; text-align: center; border-bottom: 2px dotted var(--border); line-height: .2; margin: 6px 0; }
-.cf-sides { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
-.cf-side { display: grid; gap: 4px; align-content: start; min-width: 0; }
-.cf-side-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.cf-sides { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 14px; }
+.card.cf-side { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; align-content: start; align-items: start;
+  min-width: 0; overflow-wrap: anywhere; }
+.cf-side > *, .cf-fact > * { min-width: 0; }
+.cf-side-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
 .cf-side-code { font-size: 1.5rem; font-weight: 800; }
 .cf-tl { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
 .cf-tl > .muted:first-child { min-width: 78px; }
 .cf-facts { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 6px; }
-.cf-fact { display: grid; gap: 0; margin-bottom: 6px; }
-.cf-big { font-size: 1.6rem; }
-.cf-perf { display: grid; gap: 4px; margin-bottom: 6px; }
+.cf-fact { display: grid; gap: 0; margin-bottom: 6px; min-width: 0; max-width: 100%; }
 .cf-events { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: .88rem; overflow-wrap: anywhere; }
 .cf-map { height: 260px; border: 1px solid var(--border); border-radius: var(--radius-l); margin: 14px 0 0; z-index: 0; }
 /* Home (home.js): the map fills the view under the tab bar; the tiles float
@@ -1163,6 +1168,227 @@ select { color: var(--text); background: var(--surface); border: 1px solid var(-
 .share-panel .share-sub { margin: 0 0 4px; font-size: 1rem; }
 .share-panel .share-link-url { flex: 1 1 16em; min-width: 0; font-family: ui-monospace, monospace; font-size: .85rem; }
 
+/* -- Boarding-pass flight cards & in-place detail view ------------------- */
+.cf-globe-page .home-tiles { width: min(460px, calc(100% - 110px)); }
+/* Wide screens: room for the boarding-pass card's right-hand ticket rail
+   (the card puts it beside the route only when the card is over 640px). */
+@media (min-width: 1280px) { .cf-globe-page .home-tiles { width: min(720px, calc(100% - 110px)); } }
+.cf-globe-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; }
+.cf-globe-page.is-detail-open > .wl-sheet,
+.cf-globe-page.is-detail-open .home-tiles { display: none; }
+
+.cf-bp {
+  --bp-ink: #eef4ff; --bp-muted: #9eb3d4; --bp-line: rgba(148, 184, 232, .24);
+  display: grid; gap: 0; min-width: 0;
+  background: linear-gradient(155deg, #0b162c 0%, #132547 58%, #0e1d38 100%);
+  color: var(--bp-ink); border: 1px solid var(--bp-line); border-radius: var(--radius-l);
+  box-shadow: 0 8px 24px rgba(4, 10, 24, .28); overflow: hidden;
+}
+.cf-bp.cf-pick-row { flex-direction: column; align-items: stretch; }
+.cf-bp.selected { border-color: #60a5fa; box-shadow: 0 0 0 2px rgba(96, 165, 250, .4), 0 10px 26px rgba(4, 10, 24, .34); }
+.cf-bp-main { display: flex; align-items: stretch; min-width: 0; }
+.cf-bp-pick { flex: 1; min-width: 0; display: grid; gap: 8px; padding: 12px 10px 10px 14px;
+  font: inherit; color: var(--bp-ink); background: none; border: 0; text-align: left; cursor: pointer; }
+.cf-bp-pick:focus-visible, .cf-bp-open:focus-visible { outline: 2px solid #7dd3fc; outline-offset: -2px; }
+.cf-bp-open { flex: none; align-self: center; padding: 10px 12px; color: #8cc8ff; font-weight: 600; text-decoration: none; white-space: nowrap; }
+.cf-bp-open:hover { color: #ffffff; text-decoration: underline; }
+.cf-bp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.cf-bp-head-left { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.cf-bp-head-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.cf-bp-ident { font-size: 1.05rem; font-weight: 800; letter-spacing: .02em; color: #ffffff; }
+.cf-bp-when { font-size: .8rem; color: var(--bp-muted); min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cf-bp-shared { font-size: .68rem; font-weight: 700; letter-spacing: .05em; text-transform: uppercase;
+  padding: 2px 8px; border-radius: var(--radius-pill);
+  background: rgba(56, 189, 248, .18); color: #7dd3fc; border: 1px solid rgba(125, 211, 252, .38); white-space: nowrap; }
+.cf-bp-pill { font-size: .72rem; font-weight: 700; padding: 2px 9px; border-radius: var(--radius-pill); white-space: nowrap; }
+.cf-bp-pill.cf-ok { color: #6ee7b7; background: rgba(16, 185, 129, .2); }
+.cf-bp-pill.cf-live { color: #7dd3fc; background: rgba(56, 189, 248, .22); }
+.cf-bp-pill.cf-warn { color: #fcd34d; background: rgba(245, 158, 11, .22); }
+.cf-bp-pill.cf-bad { color: #fca5a5; background: rgba(239, 68, 68, .22); }
+.cf-bp-pill.cf-plain { color: #cbd5e1; background: rgba(148, 163, 184, .18); }
+
+.cf-bp-mid { display: grid; grid-template-columns: minmax(0, auto) minmax(72px, 1fr) minmax(0, auto); align-items: center; gap: 10px; min-width: 0; }
+.cf-bp-end { display: grid; gap: 1px; min-width: 0; }
+.cf-bp-end.cf-right { text-align: right; justify-items: end; }
+.cf-bp-code { font-size: 1.65rem; font-weight: 800; line-height: 1.05; letter-spacing: .03em; color: #ffffff; }
+.cf-bp-city { font-size: .78rem; color: var(--bp-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 120px; }
+.cf-bp-time { display: inline-flex; align-items: baseline; gap: 6px; font-size: .9rem; font-weight: 700;
+  font-variant-numeric: tabular-nums; color: #e2ecff; white-space: nowrap; }
+.cf-bp-struck { color: #8fa6cb; font-weight: 500; font-size: .8rem; font-variant-numeric: tabular-nums; }
+.cf-bp-arc-wrap { display: grid; justify-items: center; gap: 2px; min-width: 0; }
+.cf-bp-arc-svg { width: 100%; max-width: 180px; height: auto; overflow: visible; }
+.cf-bp-arc-large { max-width: 320px; }
+.cf-bp-arc-meta { font-size: .74rem; color: var(--bp-muted); white-space: nowrap; text-align: center; }
+.cf-arc-track { fill: none; stroke: rgba(148, 184, 232, .35); stroke-width: 2; stroke-dasharray: 4 4; }
+.cf-arc-fill { fill: none; stroke: #38bdf8; stroke-width: 2.5; stroke-linecap: round; }
+.cf-arc-fill.is-done { stroke: #4ade80; }
+.cf-arc-fill.is-live { stroke-dasharray: 6 3; animation: cf-arc-flow 1.8s linear infinite; }
+.cf-arc-dot { fill: #9eb3d4; }
+.cf-arc-dot.is-done { fill: #4ade80; }
+.cf-arc-plane { fill: #ffffff; }
+.cf-arc-pulse { fill: rgba(56, 189, 248, .28); animation: cf-arc-pulse 2s ease-out infinite; transform-origin: center; }
+@keyframes cf-arc-flow { to { stroke-dashoffset: -18; } }
+@keyframes cf-arc-pulse { from { opacity: .85; } to { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .cf-arc-fill.is-live, .cf-arc-pulse { animation: none; }
+}
+
+/* The ticket rail: one tear-off boarding-pass ticket per traveler. The card
+   is a container; with room (over 640px) the rail sits right of the route
+   section behind a dashed perforation with page-coloured notches, otherwise
+   it stacks below as full-width strips. */
+.cf-globe-list, .cf-detail-left, .cf-sx-pax { container-type: inline-size; }
+.cf-bp-split { grid-template-columns: minmax(0, 1fr); }
+.cf-rail { position: relative; display: grid; align-content: start; gap: 10px; min-width: 0;
+  padding: 12px 16px 14px; background: rgba(5, 11, 24, .4); border-top: 2px dashed var(--bp-line); }
+.cf-rail-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.cf-rail-label { font-size: .66rem; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; color: var(--bp-muted); }
+.cf-rail-spacer { flex: 1; }
+.cf-rail .cf-bp-shared { font-size: 10px; padding: 2px 8px; border: 0; border-radius: 999px;
+  color: #5eead4; background: rgba(45, 212, 191, .16); }
+.cf-rail-tickets { display: grid; min-width: 0; }
+.cf-ticket { position: relative; display: grid; gap: 10px; min-width: 0; padding: 12px 2px; }
+.cf-ticket + .cf-ticket { border-top: 2px dashed var(--bp-line); }
+.cf-ticket + .cf-ticket::before, .cf-ticket + .cf-ticket::after { content: ""; position: absolute; top: -8px;
+  width: 14px; height: 14px; border-radius: 50%; background: var(--bg); }
+.cf-ticket + .cf-ticket::before { left: -23px; }
+.cf-ticket + .cf-ticket::after { right: -23px; }
+.cf-bp-split > .cf-rail::before, .cf-bp-split > .cf-rail::after { content: ""; position: absolute; top: -9px;
+  width: 16px; height: 16px; border-radius: 50%; background: var(--bg); }
+.cf-bp-split > .cf-rail::before { left: -9px; }
+.cf-bp-split > .cf-rail::after { right: -9px; }
+.cf-tk-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.cf-tk-lbl { font-size: .62rem; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; color: var(--bp-muted); }
+.cf-tk-flight { margin-left: auto; font-family: ui-monospace, monospace; font-size: .72rem; color: #c7d6ee; white-space: nowrap; }
+.cf-tk-body { display: flex; align-items: center; justify-content: space-between; gap: 14px; min-width: 0; }
+.cf-tk-pax { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.cf-tk-av { flex: none; display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%;
+  font-size: .72rem; font-weight: 800; color: #0b162c; }
+.cf-av-0 { background: #7dd3fc; } .cf-av-1 { background: #fcd34d; } .cf-av-2 { background: #86efac; }
+.cf-av-3 { background: #f9a8d4; } .cf-av-4 { background: #c4b5fd; } .cf-av-5 { background: #fdba74; }
+.cf-av-6 { background: #5eead4; } .cf-av-7 { background: #fca5a5; }
+.cf-tk-who { display: grid; gap: 2px; min-width: 0; }
+.cf-tk-name { font-weight: 700; color: #ffffff; overflow-wrap: anywhere; line-height: 1.2; }
+.cf-tk-group { font-size: .76rem; color: var(--bp-muted); }
+.cf-tk-seat { flex: none; display: grid; justify-items: end; gap: 0; text-align: right; }
+.cf-tk-seat-val { font-family: ui-monospace, monospace; font-size: 26px; line-height: 1.05; font-weight: 800; color: #ffffff; }
+.cf-tk-facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 10px 14px; }
+.cf-tk-field { display: grid; gap: 2px; min-width: 0; }
+.cf-tk-val { font-size: .9rem; color: #ffffff; overflow-wrap: anywhere; }
+.cf-tk-code { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.cf-tk-code-txt { display: grid; gap: 1px; }
+.cf-tk-code-val { font-family: ui-monospace, monospace; font-size: .8rem; letter-spacing: .08em; color: #e2ecff; }
+.cf-rail-note { margin: 0; font-size: .74rem; color: var(--bp-muted); }
+.cf-bp-in-code { flex: 1 1 120px; font-family: ui-monospace, monospace; text-transform: uppercase; }
+
+/* Decorative barcode (no encoding; aria-hidden) */
+.cf-bc { display: flex; align-items: stretch; height: 30px; min-width: 0; overflow: hidden; }
+.cf-bc-bar { flex: none; background: #e2ecff; }
+.cf-bc-w1 { width: 1px; } .cf-bc-w2 { width: 2px; } .cf-bc-w3 { width: 3px; } .cf-bc-w4 { width: 4px; }
+.cf-bc-g1 { margin-right: 1px; } .cf-bc-g2 { margin-right: 2px; } .cf-bc-g3 { margin-right: 3px; }
+
+@container (min-width: 641px) {
+  .cf-bp-split { grid-template-columns: minmax(0, 1fr) 330px; }
+  .cf-bp-split > .cf-rail { border-top: 0; border-left: 2px dashed var(--bp-line); padding: 12px 18px 14px; }
+  .cf-bp-split > .cf-rail::before, .cf-bp-split > .cf-rail::after { left: -9px; right: auto; }
+  .cf-bp-split > .cf-rail::before { top: -9px; }
+  .cf-bp-split > .cf-rail::after { top: auto; bottom: -9px; }
+  .cf-bp-split > .cf-bp-main { align-self: center; }
+  /* Between tickets only the card's outer edge is notched. */
+  .cf-bp-split .cf-ticket + .cf-ticket::before { display: none; }
+  .cf-bp-split .cf-ticket + .cf-ticket::after { right: -25px; }
+}
+@container (max-width: 640px) {
+  .cf-bc { height: 26px; }
+}
+
+/* The detail view's larger tickets: a 52px barcode with the code centred below. */
+.cf-rail-large { padding: 14px 18px 16px; }
+.cf-rail-large .cf-ticket + .cf-ticket::before { left: -25px; }
+.cf-rail-large .cf-ticket + .cf-ticket::after { right: -25px; }
+.cf-rail-large .cf-tk-name { font-size: 1.05rem; }
+.cf-rail-large .cf-tk-seat-val { font-size: 32px; }
+.cf-rail-large .cf-tk-av { width: 36px; height: 36px; font-size: .8rem; }
+.cf-rail-large .cf-tk-code { flex-direction: column; align-items: center; gap: 6px; }
+.cf-rail-large .cf-bc { height: 52px; justify-content: center; max-width: 100%; }
+.cf-rail-large .cf-tk-code-txt { justify-items: center; text-align: center; }
+.cf-rail-large .cf-tk-code-txt .cf-tk-lbl { display: none; }
+.cf-rail-large .cf-tk-code-val { font-size: .95rem; }
+.cf-detail-pax-head { padding: 12px 16px 10px; }
+
+.cf-bp-action { font: inherit; font-size: .76rem; font-weight: 600; color: #7dd3fc; background: rgba(56, 189, 248, .12);
+  border: 1px solid rgba(125, 211, 252, .3); border-radius: var(--radius-pill); padding: 2px 9px; cursor: pointer; }
+.cf-bp-action:hover { background: rgba(56, 189, 248, .22); color: #ffffff; }
+.cf-bp-edit-btn { font: inherit; font-size: .76rem; font-weight: 600; color: #93c5fd; background: rgba(147, 197, 253, .12);
+  border: 1px solid rgba(147, 197, 253, .28); border-radius: 6px; padding: 2px 8px; cursor: pointer; }
+.cf-bp-edit-btn:hover { background: rgba(147, 197, 253, .24); color: #ffffff; }
+.cf-bp-edit { display: grid; gap: 6px; padding: 8px; border-radius: var(--radius-s); background: rgba(255, 255, 255, .07); }
+.cf-bp-edit-fields { display: flex; gap: 6px; flex-wrap: wrap; }
+.cf-bp-in { font: inherit; font-size: .84rem; padding: 4px 8px; color: #ffffff; background: rgba(8, 16, 34, .88);
+  border: 1px solid rgba(148, 184, 232, .38); border-radius: 7px; min-width: 0; }
+.cf-bp-in-name, .cf-bp-in-user { flex: 2 1 130px; }
+.cf-bp-in-seat { flex: 0 1 68px; }
+.cf-bp-in-group { flex: 0 1 88px; }
+.cf-bp-edit-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.cf-bp-btn { font: inherit; font-size: .78rem; font-weight: 600; padding: 3px 10px; border-radius: 6px;
+  border: 1px solid rgba(148, 184, 232, .35); background: rgba(255, 255, 255, .08); color: #e2ecff; cursor: pointer; }
+.cf-bp-btn.cf-bp-save { background: #2563eb; border-color: #3b82f6; color: #ffffff; }
+.cf-bp-btn.cf-bp-del { color: #fca5a5; border-color: rgba(252, 165, 165, .35); margin-left: auto; }
+.cf-bp-btn[disabled] { opacity: .55; cursor: default; }
+.cf-bp-err { font-size: .8rem; font-weight: 600; color: #fca5a5; overflow-wrap: anywhere; }
+.cf-bp-empty { font-size: .82rem; color: var(--bp-muted); }
+
+/* Mobile collapsed card overrides for dark-navy boarding-pass look */
+.cf-bp-card { background: linear-gradient(155deg, #0b162c 0%, #132547 58%, #0e1d38 100%);
+  color: #eef4ff; border-color: rgba(148, 184, 232, .24); }
+.cf-bp-card .cf-card-when, .cf-bp-card .cf-card-time { color: #9eb3d4; }
+.cf-bp-card .cf-card-code, .cf-bp-card .cf-card-ident, .cf-bp-card .cf-card-words { color: #ffffff; }
+.cf-bp-card .cf-card-mid { flex: 1; min-width: 60px; }
+.cf-sx-pax { margin-top: 2px; }
+
+/* In-place detail view */
+.cf-detail-shell { position: absolute; inset: 0; z-index: 600; overflow-y: auto; background: var(--grad-page); padding: 18px 22px 36px; }
+.cf-detail-shell[hidden] { display: none; }
+.cf-detail-wrap { max-width: 1120px; margin: 0 auto; display: grid; gap: 14px; }
+.cf-detail-bar { display: flex; align-items: center; gap: 10px; }
+.cf-detail-remove { display: flex; justify-content: center; padding: 10px 0 4px; border-top: 1px solid var(--border); }
+.cf-detail-remove-note { margin: 0; text-align: center; overflow-wrap: anywhere; }
+.cf-detail-grid { display: grid; grid-template-columns: minmax(280px, 340px) minmax(0, 1fr); gap: 16px; align-items: start; }
+.cf-detail-left { display: grid; gap: 14px; align-content: start; }
+.cf-detail-main { display: grid; gap: 14px; min-width: 0; }
+/* Below 900px a 280-340px side column leaves the main one too narrow for
+   the hero's route row (it clipped): stack them, as phones already do. */
+@media (max-width: 900px) {
+  .cf-detail-grid { grid-template-columns: minmax(0, 1fr); }
+}
+.cf-bp-hero { padding: 16px 18px; gap: 12px; }
+.cf-bp-hero-code { font-size: clamp(1.8rem, 5vw, 2.5rem); color: #ffffff; }
+.cf-bp-hero-mid { gap: 14px; }
+.cf-bp-checked { font-size: .8rem; color: var(--bp-muted); }
+
+.cf-stat-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 10px; }
+.cf-stat-tile { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; padding: 10px 12px; background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius-m); box-shadow: var(--shadow-1); }
+.cf-stat-lbl { font-size: .74rem; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+.cf-stat-val { font-size: 1.1rem; line-height: 1.2; }
+.cf-stat-sub { font-size: .8rem; color: var(--muted); }
+.cf-stat-tile.cf-tone-live { border-color: color-mix(in srgb, var(--info) 45%, var(--border)); }
+.cf-stat-tile.cf-tone-warn { border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); }
+.cf-stat-tile.cf-tone-ok { border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); }
+.cf-stat-tile.cf-tone-bad { border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); }
+
+.cf-timeline-card h3 { margin-bottom: 10px; }
+.cf-timeline { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(96px, 100%), 1fr)); gap: 8px; list-style: none; margin: 0; padding: 0; }
+.cf-phase { position: relative; display: grid; justify-items: center; text-align: center; gap: 4px; padding: 6px 4px; min-width: 0; overflow-wrap: anywhere;
+  border-radius: var(--radius-s); background: var(--surface-2); }
+.cf-phase-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--border); }
+.cf-phase.is-done .cf-phase-dot { background: var(--ok); }
+.cf-phase.is-active { background: color-mix(in srgb, var(--info) 12%, var(--surface)); }
+.cf-phase.is-active .cf-phase-dot { background: var(--info); box-shadow: 0 0 0 3px color-mix(in srgb, var(--info) 24%, transparent); }
+.cf-phase.is-cancelled .cf-phase-dot { background: var(--danger); }
+.cf-phase-label { font-size: .78rem; font-weight: 700; }
+.cf-phase-detail { font-size: .72rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+
 /* -- Home and Flights on phones: a bottom sheet over the map (sheet.js) ----
    The Flighty pattern (owner direction, Dec 4): the map fills the screen and
    the tiles live in a sheet with rounded top corners and a grip, resting
@@ -1217,4 +1443,10 @@ select { color: var(--text); background: var(--surface); border: 1px solid var(-
   /* Pinch zooms on a phone; the switcher and locate buttons stay. */
   .home .leaflet-control-zoom { display: none; }
   .home .maplibregl-ctrl-group:has(> .maplibregl-ctrl-zoom-in) { display: none; }
+  .cf-globe-page .home-tiles { width: auto; }
+  .cf-detail-shell { overflow: hidden; padding: 0; z-index: 1200; }
+  .cf-detail-wrap { height: 100%; overflow-y: auto; align-content: start;
+    padding: 12px 12px calc(var(--wl-sheet-visible, 150px) + 22px); }
+  .cf-detail-grid { grid-template-columns: minmax(0, 1fr); }
+  .cf-timeline { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

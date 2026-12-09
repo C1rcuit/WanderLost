@@ -22,7 +22,7 @@ DIGITS = 6
 STEP = 30          # seconds per code
 WINDOW = 1         # steps accepted either side of now
 SECRET_BYTES = 20  # 160 bits, RFC 4226's recommended length
-ISSUER = "Wanderlost"
+ISSUER = "WanderLost"
 
 
 def clock():

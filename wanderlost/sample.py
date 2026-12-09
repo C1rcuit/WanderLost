@@ -65,7 +65,7 @@ def create_sample(store):
         "name": SAMPLE_NAME,
         "summary": "Sample data: three days on an invented island. Edit or delete anything.",
         "start_date": "2027-05-10", "end_date": "2027-05-12",
-        "notes": "This trip is fictional sample content shipped with Wanderlost.",
+        "notes": "This trip is fictional sample content shipped with WanderLost.",
     })
     slug = trip["slug"]
     cover_rel = store.save_file(slug, "images", "sample-cover.png", _png(960, 320, (38, 84, 124), (230, 180, 120)))

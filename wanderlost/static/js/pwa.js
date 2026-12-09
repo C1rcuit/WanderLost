@@ -19,6 +19,6 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
     reg.then((r) => r && r.update()).catch(() => { /* offline: try next time */ });
   });
   navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (hadController) toast('Wanderlost was updated. Reload the page, or close and reopen the app, to use the new version.');
+    if (hadController) toast('WanderLost was updated. Reload the page, or close and reopen the app, to use the new version.');
   });
 }

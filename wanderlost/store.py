@@ -1,4 +1,4 @@
-"""Wanderlost data store.
+"""WanderLost data store.
 
 All user data lives under DATA_DIR (see README "Data directory format"):
 

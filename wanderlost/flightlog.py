@@ -13,8 +13,8 @@ counter. It reads two stores that already exist —
     flights.FlightStore (latest snapshot, history, event log) —
 
 and derives everything else: the upcoming / previous lists, mileage,
-per-year figures, planes, destinations, and on-time performance computed
-solely from the snapshots we have accumulated ourselves. Nothing here is
+per-year figures, planes, destinations, and each flight's detail (its
+snapshot, event log and route line). Nothing here is
 invented: a figure without data behind it is absent, and every figure
 carries the count it rests on.
 """
@@ -22,15 +22,10 @@ carries the count it rests on.
 import datetime as _dt
 import math
 import re
-import statistics
 
 from . import airports, flights
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-
-# A flight counts as on time when it arrives less than 15 minutes after
-# its schedule (the US DOT convention, also what Flighty shows).
-LATE_MINUTES = 15
 
 # ICAO aircraft type designators -> a readable name (public reference data).
 AIRCRAFT = {
@@ -99,14 +94,15 @@ def _minutes_between(a, b):
     return round((b - a).total_seconds() / 60)
 
 
-def delay_minutes(scheduled, actual):
-    """Minutes `actual` fell after `scheduled` (negative when early)."""
-    return _minutes_between(_parse_utc(scheduled), _parse_utc(actual))
-
-
 # ---------------------------------------------------------------------------
 # Gathering: one entry per flight, from trips and the tracked store
 # ---------------------------------------------------------------------------
+
+def _text(v):
+    """A stored string field, trimmed; anything else (absent, null, a
+    hand-edited non-string) reads as ""."""
+    return v.strip() if isinstance(v, str) else ""
+
 
 def _blank(key):
     return {
@@ -116,6 +112,8 @@ def _blank(key):
         "snapshot": None, "status": None, "last_checked": None, "lookup_error": None,
         "checks": 0, "miles": None, "minutes": None,
         "source": None, "superseded_by": None,
+        "travelers": [], "shared_trip": False, "is_owner": False, "can_remove": False,
+        "confirmation": "",
     }
 
 
@@ -136,12 +134,16 @@ def _from_trip(summary, f):
         "trip": {"slug": summary["slug"], "name": summary.get("name") or summary["slug"],
                  "flight_id": f.get("id")},
         "seat": f.get("seat") or "",
+        # The trip's booking code; a tracked record's own code wins (_attach).
+        "confirmation": _text(f.get("confirmation")),
     })
     return e
 
 
-def _attach(e, rec):
-    """Fold a tracked record (the flight store) into an entry."""
+def _attach(e, rec, codes=True):
+    """Fold a tracked record (the flight store) into an entry. `codes`
+    False keeps the record's confirmation code out (gather: a shared
+    record another account's trip registered)."""
     snap = rec.get("snapshot") or None
     e["tracked_id"] = rec["id"]
     e["manual"] = bool(rec.get("manual"))
@@ -158,6 +160,11 @@ def _attach(e, rec):
     e["checks"] = len(rec.get("history") or [])
     e["source"] = rec.get("source")
     e["superseded_by"] = rec.get("superseded_by")
+    e["travelers"] = list(rec.get("travelers") or [])
+    # The record's own code (POST /api/flights/<id>/confirmation) when set;
+    # otherwise the trip flight's, which _from_trip put on the entry.
+    if codes:
+        e["confirmation"] = _text(rec.get("confirmation")) or e["confirmation"]
     if snap:
         # The live record is the truth about where the flight goes.
         e["origin"] = snap.get("origin") or e["origin"]
@@ -206,10 +213,19 @@ def gather(store, fstore, can_see=None, can_see_record=None, viewer=None):
         except Exception:
             continue
         summary = {"slug": slug, "name": trip.get("name") or summary.get("name")}
+        shared_trip = False
+        try:
+            meta, _ = store.load_meta(slug)
+            shared_trip = bool(meta.get("acl"))
+        except Exception:
+            pass
         for f in trip.get("flights") or []:
             e = _from_trip(summary, f)
+            e["shared_trip"] = shared_trip
             if e["key"] in entries:
                 entries[e["key"]]["also_on"].append(e["trip"])
+                if shared_trip:
+                    entries[e["key"]]["shared_trip"] = True
             else:
                 entries[e["key"]] = e
     records = fstore.list()
@@ -221,7 +237,13 @@ def gather(store, fstore, can_see=None, can_see_record=None, viewer=None):
             continue
         if rec["id"] in entries:
             if flights.trusted_for(rec, viewer):
-                _attach(entries[rec["id"]], rec)
+                # The record's booking code belongs to the trip that
+                # registered it (or to its owner): a viewer who reaches the
+                # same flight through another trip does not get it.
+                link = (rec.get("trip") or {}).get("slug")
+                codes = (rec.get("owner") == viewer if rec.get("owner")
+                         else not link or bool(seen(link)))
+                _attach(entries[rec["id"]], rec, codes=codes)
             continue
         # can_see_record (the server's flight_visible) carries the trip rule
         # itself, and also covers an imported record whose trip is not here.
@@ -356,43 +378,6 @@ def favorite_destinations(entries, limit=5):
 
 
 # ---------------------------------------------------------------------------
-# On-time performance — only from our own tracking history
-# ---------------------------------------------------------------------------
-
-def _instance(e):
-    s = e["snapshot"] or {}
-    return {
-        "key": e["key"], "date": e["date"], "ident": e["ident"], "status": s.get("status"),
-        "departure_delay": delay_minutes(s.get("scheduled_departure"), s.get("actual_departure")),
-        "arrival_delay": delay_minutes(s.get("scheduled_arrival"), s.get("actual_arrival")),
-    }
-
-
-def performance(entries):
-    """On-time figures over tracked instances (entries with a snapshot).
-    No percentage without at least one completed (arrived, with times)
-    instance behind it."""
-    rows = [_instance(e) for e in entries if e["snapshot"]]
-    rows.sort(key=lambda r: r["date"] or "", reverse=True)
-    done = [r for r in rows if r["status"] == "arrived" and r["arrival_delay"] is not None]
-    deps = [r["departure_delay"] for r in rows if r["departure_delay"] is not None]
-    out = {"tracked": len(rows), "completed": len(done),
-           "cancelled": sum(1 for r in rows if r["status"] == "cancelled"),
-           "diverted": sum(1 for r in rows if r["status"] == "diverted"),
-           "late_threshold": LATE_MINUTES, "instances": rows[:20]}
-    if done:
-        arr = [r["arrival_delay"] for r in done]
-        on_time = sum(1 for d in arr if d < LATE_MINUTES)
-        out.update(on_time=on_time, on_time_pct=round(100 * on_time / len(done)),
-                   avg_arrival_delay=round(statistics.mean(arr)),
-                   median_arrival_delay=round(statistics.median(arr)),
-                   worst_arrival_delay=max(arr))
-    if deps:
-        out["median_departure_delay"] = round(statistics.median(deps))
-    return out
-
-
-# ---------------------------------------------------------------------------
 # The detail view
 # ---------------------------------------------------------------------------
 
@@ -447,13 +432,9 @@ def detail(entries, fstore, key):
     # A superseded per-owner flight shows the shared record's event log,
     # as it shows that record's snapshot.
     rec = fstore.get(e["superseded_by"] or e["tracked_id"]) if e["tracked_id"] else None
-    same_flight = [x for x in entries if e["ident"] and x["ident"] == e["ident"]]
-    same_route = [x for x in entries if e["origin"] and x["origin"] == e["origin"]
-                  and x["destination"] == e["destination"]]
     return {
         "flight": e,
         "events": (rec or {}).get("events") or [],
-        "performance": {"flight": performance(same_flight), "route": performance(same_route)},
         "path": great_circle(e["origin"], e["destination"]),
         "aircraft_name": aircraft_name((e["snapshot"] or {}).get("aircraft_type")),
         "airports": airport_rows([e]),
