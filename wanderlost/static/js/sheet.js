@@ -16,9 +16,12 @@
  * so the page's tiles lay out exactly as they did before the sheet, and
  * this module leaves every inline style off.
  *
- * Optional: a bar fixed under the sheet (Home's tile selector).
- * The grip is a button: a tap opens a collapsed sheet fully and collapses
- * any other, so the keyboard reaches every rest. */
+ * Optional: a bar fixed under the sheet (Home's tile selector), and a
+ * fourth rest below collapsed (opts.minimal, Home) where only the grip
+ * shows above the bar and the map has the whole screen.
+ * The grip is a button: a tap opens a collapsed sheet fully, raises a
+ * grip-only one to its summary and collapses any other, so the keyboard
+ * reaches every rest but the grip-only one, which only a drag reaches. */
 
 import { el } from './util.js';
 import { snapPoints, restList, restName, pickSnap, rubber, velocity, dragOwner } from './sheetlogic.js';
@@ -37,7 +40,9 @@ export const isPhone = () => { const q = phoneQuery(); return !!(q && q.matches)
  *              collapsed summary — the page swaps what it lays out there
  *    anchor()  the content node to keep at the top when the sheet leaves
  *              its collapsed state (null: the top of the content)
- *    onRest(name) after the sheet settles: 'collapsed' | 'mid' | 'full'
+ *    minimal   true: the sheet also rests all the way down ('min'),
+ *              showing only its grip; a drag past collapsed reaches it
+ *    onRest(name) after the sheet settles: 'min' | 'collapsed' | 'mid' | 'full'
  *  Returns { node, scroll, rest, go(name), refresh(), visible(), active(), destroy() }. */
 export function bottomSheet(page, opts) {
   const grip = el('button', { type: 'button', class: 'wl-sheet-grip', 'aria-expanded': 'false', 'aria-label': 'Show more' },
@@ -93,8 +98,8 @@ export function bottomSheet(page, opts) {
     if (node.classList.contains('is-peek') || !peekH) {
       peekH = Math.min(Math.round(H * 0.5), Math.max(72, grip.offsetHeight + (opts.peek ? opts.peek() : 0)));
     }
-    rests = snapPoints(sheetH, peekH, H);
-    if (rest === 'mid' && rests.mid == null) rest = 'collapsed';
+    rests = snapPoints(sheetH, peekH, H, opts.minimal ? grip.offsetHeight : null);
+    if ((rest === 'mid' && rests.mid == null) || (rest === 'min' && rests.min == null)) rest = 'collapsed';
     if (!drag) place(rests[rest]);
   }
 
@@ -104,8 +109,9 @@ export function bottomSheet(page, opts) {
     rest = name;
     node.classList.toggle('is-animating', animate !== false);
     node.classList.remove('is-dragging');
-    if (name !== 'collapsed') setPeek(false);
-    else if (was !== 'collapsed' || !node.classList.contains('is-peek')) {
+    const down = name === 'collapsed' || name === 'min';  // both show the summary (min: under the bar)
+    if (!down) setPeek(false);
+    else if ((was !== 'collapsed' && was !== 'min') || !node.classList.contains('is-peek')) {
       // Going down: keep the summary's first node on top while it slides,
       // and swap to the summary itself once it is down.
       const a = opts.anchor && opts.anchor();
@@ -119,7 +125,7 @@ export function bottomSheet(page, opts) {
     frame = setTimeout(() => {
       node.classList.remove('is-animating');
       if (!alive) return;
-      if (rest === 'collapsed' && !drag) { setPeek(true); layout(); }
+      if ((rest === 'collapsed' || rest === 'min') && !drag) { setPeek(true); layout(); }
       if (opts.onRest) opts.onRest(rest);
     }, animate === false ? 0 : 320);
   }
@@ -143,7 +149,7 @@ export function bottomSheet(page, opts) {
       if (drag.owner !== 'sheet') return false;
       node.classList.remove('is-animating');
       node.classList.add('is-dragging');
-      if (rest === 'collapsed' && dy < 0) setPeek(false);  // opening: the whole content, the summary still on top
+      if ((rest === 'collapsed' || rest === 'min') && dy < 0) setPeek(false);  // opening: the whole content, the summary still on top
     }
     if (drag.owner !== 'sheet') return false;
     const r = restList(rests);
@@ -189,7 +195,7 @@ export function bottomSheet(page, opts) {
   });
   grip.addEventListener('click', () => {
     if (grip.dataset.dragged) { delete grip.dataset.dragged; return; }
-    if (active()) settle(rest === 'collapsed' ? 'full' : 'collapsed');
+    if (active()) settle(rest === 'collapsed' ? 'full' : 'collapsed');  // from min: up to the summary
   });
 
   /* -- keeping it measured -------------------------------------------------- */
@@ -209,11 +215,12 @@ export function bottomSheet(page, opts) {
     node,
     scroll,
     get rest() { return rest; },
-    /** Rest at 'collapsed' | 'mid' | 'full' (mid falls back to full). */
+    /** Rest at 'min' | 'collapsed' | 'mid' | 'full' (mid falls back to
+     *  full, min to collapsed). */
     go(name, animate) {
       if (!active()) return;
       layout();
-      settle(name === 'mid' && rests.mid == null ? 'full' : name, animate);
+      settle(name === 'mid' && rests.mid == null ? 'full' : name === 'min' && rests.min == null ? 'collapsed' : name, animate);
     },
     /** Re-measure after the page changed what the summary holds. */
     refresh() {

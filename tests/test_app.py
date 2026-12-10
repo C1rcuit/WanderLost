@@ -654,7 +654,7 @@ class PersistenceTests(Base):
         slug = t["slug"]
         before = self.ok("GET", "/api/trips/" + slug)
         self.assertEqual(before["name"], SAMPLE_NAME)
-        self.assertEqual(len(before["days"]), 3)
+        self.assertEqual(len(before["days"]), 7)
         self.assertEqual([c["done"] for c in before["checklist"]], [True, True, False, False])
         self.assertEqual(len(before["expenses"]), 3)
         self.restart()

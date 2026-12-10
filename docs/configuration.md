@@ -43,6 +43,6 @@ Everything is set through environment variables, read once at start. The README'
 host port, default 8420), `WANDERLOST_UID` / `WANDERLOST_GID` (the container's user, default
 `1000:1000`) and `TZ` (the zone the background jobs use, default UTC).
 
-**Command line.** `python3 -m wanderlost` serves. `--sample` adds the fictional sample trip to a
+**Command line.** `python3 -m wanderlost` serves. `--sample` adds the sample trip (Japan) to a
 data directory with no trips yet and exits; with `--serve` it then serves. `--sample` leaves a
 data directory that already holds a trip as it is, so it is safe to leave on.

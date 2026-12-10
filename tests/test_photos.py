@@ -1,6 +1,6 @@
 """Photo fetching tests. The network is never touched: wanderlost.photos.http_get,
 the module's only network call, is replaced by FakeNet, which answers from
-fixtures and records every URL asked for. Only fictional places are used."""
+fixtures and records every URL asked for. Place names are real; every response is an invented fixture."""
 
 import email.message
 import email.utils
@@ -102,19 +102,19 @@ def quillan_net(**kw):
     """A fictional lighthouse with a lead image, two more article images
     (and a flag that must be skipped), plus two nearby Commons photos."""
     files = {
-        "File:Quillan Light.jpg": (jpg("lead"), "image/jpeg"),
-        "File:Quillan Light lamp room.png": (PNG + b"lamp", "image/png"),
-        "File:Quillan Light from the sea.jpg": (jpg("sea"), "image/jpeg"),
-        "File:Flag of Quillan.png": (PNG + b"flag", "image/png"),
-        "File:Quillan harbour.jpg": (jpg("harbour"), "image/jpeg"),
-        "File:Quillan cliffs.jpg": (jpg("cliffs"), "image/jpeg"),
+        "File:Inubosaki Lighthouse.jpg": (jpg("lead"), "image/jpeg"),
+        "File:Inubosaki Lighthouse lamp room.png": (PNG + b"lamp", "image/png"),
+        "File:Inubosaki Lighthouse from the sea.jpg": (jpg("sea"), "image/jpeg"),
+        "File:Flag of Japan.png": (PNG + b"flag", "image/png"),
+        "File:Choshi harbour.jpg": (jpg("harbour"), "image/jpeg"),
+        "File:Byobugaura cliffs.jpg": (jpg("cliffs"), "image/jpeg"),
     }
     files.update(kw.pop("files", {}))
-    args = dict(article="Quillan Light", lead="Quillan_Light.jpg",
-                article_images=["File:Quillan Light lamp room.png", "File:Flag of Quillan.png",
-                                "File:Quillan Light.jpg", "File:Quillan Light from the sea.jpg",
-                                "File:Quillan diagram.svg"],
-                nearby=["File:Quillan harbour.jpg", "File:Quillan cliffs.jpg"], files=files)
+    args = dict(article="Inubosaki Lighthouse", lead="Inubosaki_Lighthouse.jpg",
+                article_images=["File:Inubosaki Lighthouse lamp room.png", "File:Flag of Japan.png",
+                                "File:Inubosaki Lighthouse.jpg", "File:Inubosaki Lighthouse from the sea.jpg",
+                                "File:Inubosaki diagram.svg"],
+                nearby=["File:Choshi harbour.jpg", "File:Byobugaura cliffs.jpg"], files=files)
     args.update(kw)
     return FakeNet(**args)
 
@@ -130,7 +130,7 @@ class PhotoBase(Base):
             p = mock.patch.object(photos, name, value)
             p.start()
             self.addCleanup(p.stop)
-        self.slug = self.new_trip("Isle of Quillan (fictional)")["slug"]
+        self.slug = self.new_trip("Japan sample trip")["slug"]
         self.base = "/api/trips/" + self.slug
         self.day = self.ok("POST", self.base + "/days", {"title": "Day"}, 201)["item"]
 
@@ -165,7 +165,7 @@ class PhotoBase(Base):
 class EntryFetchTests(PhotoBase):
     def test_fetch_stores_files_with_provenance_in_order(self):
         fake = self.net(quillan_net())
-        e = self.entry("Quillan Light")
+        e = self.entry("Inubosaki Lighthouse")
         r = self.fetch(e["id"])
         self.assertEqual(r["result"]["status"], "fetched")
         self.assertEqual((r["result"]["fetched"], r["result"]["source"]), (5, "wikimedia"))
@@ -174,8 +174,8 @@ class EntryFetchTests(PhotoBase):
         self.assertEqual([self.stored(p["file"]) for p in ph],
                          [jpg("lead"), PNG + b"lamp", jpg("sea"), jpg("harbour"), jpg("cliffs")])
         self.assertEqual([p["caption"] for p in ph],
-                         ["Quillan Light", "Quillan Light lamp room", "Quillan Light from the sea",
-                          "Quillan harbour", "Quillan cliffs"])
+                         ["Inubosaki Lighthouse", "Inubosaki Lighthouse lamp room", "Inubosaki Lighthouse from the sea",
+                          "Choshi harbour", "Byobugaura cliffs"])
         for p in ph:
             self.assertEqual(p["source"], "wikimedia")
             self.assertTrue(p["source_url"].startswith("https://commons.wikimedia.org/wiki/File:"))
@@ -191,13 +191,13 @@ class EntryFetchTests(PhotoBase):
         self.assertEqual(self.req("PATCH", self.base + "/items/" + ph[0]["id"], {"source": "upload"})[0], 400)
 
     def test_place_name_preferred_over_title_and_cap_of_nine(self):
-        many = {"File:Quillan view %d.jpg" % i: (jpg("v%d" % i), "image/jpeg") for i in range(12)}
+        many = {"File:Choshi view %d.jpg" % i: (jpg("v%d" % i), "image/jpeg") for i in range(12)}
         self.net(quillan_net(files=many, nearby=sorted(many)))
         e = self.entry("Lunch stop")
         # place_name is not an API field; an importer or hand edit may add it.
         path = os.path.join(self.dir, "trips", self.slug, "trip.json")
         data = self.disk(self.slug)
-        data["days"][0]["entries"][0]["place_name"] = "Quillan Light"
+        data["days"][0]["entries"][0]["place_name"] = "Inubosaki Lighthouse"
         with open(path, "w") as f:
             json.dump(data, f)
         r = self.fetch(e["id"])
@@ -206,7 +206,7 @@ class EntryFetchTests(PhotoBase):
         self.assertEqual(self.stored(ph[0]["file"]), jpg("lead"))  # matched the article by place_name
 
     def test_refetch_replaces_fetched_and_keeps_uploads(self):
-        e = self.entry("Quillan Light")
+        e = self.entry("Inubosaki Lighthouse")
         up = self.upload(self.slug, "photo", e["id"], "mine.jpg", jpg("mine"))["item"]
         self.net(quillan_net())
         ph = self.photos_of(e["id"], self.fetch(e["id"])["trip"])
@@ -214,7 +214,7 @@ class EntryFetchTests(PhotoBase):
         self.assertNotIn("source", ph[0])
         old_files = [p["file"] for p in ph[1:]]
         up2 = self.upload(self.slug, "photo", e["id"], "mine2.png", PNG)["item"]
-        self.net(FakeNet(nearby=["File:Quillan new.jpg"], files={"File:Quillan new.jpg": (jpg("new"), "image/jpeg")}))
+        self.net(FakeNet(nearby=["File:Choshi new.jpg"], files={"File:Choshi new.jpg": (jpg("new"), "image/jpeg")}))
         r = self.fetch(e["id"])
         self.assertEqual(r["result"]["fetched"], 1)
         ph = self.photos_of(e["id"], r["trip"])
@@ -228,7 +228,7 @@ class EntryFetchTests(PhotoBase):
 
     def test_replacing_a_fetched_photo_makes_it_the_users(self):
         self.net(quillan_net())
-        e = self.entry("Quillan Light")
+        e = self.entry("Inubosaki Lighthouse")
         first = self.photos_of(e["id"], self.fetch(e["id"])["trip"])[0]
         item = self.upload(self.slug, "replace", first["id"], "mine.jpg", jpg("mine"))["item"]
         self.assertNotIn("source", item)
@@ -238,7 +238,7 @@ class EntryFetchTests(PhotoBase):
 
     def test_nothing_found_leaves_entry_unchanged(self):
         self.net(quillan_net())
-        e = self.entry("Quillan Light")
+        e = self.entry("Inubosaki Lighthouse")
         before = self.photos_of(e["id"], self.fetch(e["id"])["trip"])
         files = self.images()
         self.net(FakeNet())
@@ -249,7 +249,7 @@ class EntryFetchTests(PhotoBase):
         self.assertEqual(self.images(), files)
 
     def test_source_error_leaves_entry_unchanged(self):
-        e = self.entry("Quillan Light")
+        e = self.entry("Inubosaki Lighthouse")
         self.upload(self.slug, "photo", e["id"], "mine.jpg", JPG)
         before = self.ok("GET", self.base)
         self.net(FakeNet(fail="could not reach the photo source (timed out)"))
@@ -263,7 +263,7 @@ class EntryFetchTests(PhotoBase):
         fake = quillan_net()
         fake.json = staticmethod(lambda obj: (b'{"query": {"pages": "nonsense"}}', "application/json"))
         self.net(fake)
-        e = self.entry("Quillan Light")
+        e = self.entry("Inubosaki Lighthouse")
         with mock.patch("sys.stderr"):
             r = self.fetch(e["id"])
         self.assertIn(r["result"]["status"], ("error", "none"))
@@ -271,11 +271,11 @@ class EntryFetchTests(PhotoBase):
 
     def test_non_image_download_is_rejected(self):
         self.net(quillan_net(files={
-            "File:Quillan Light.jpg": (HTML, "text/html"),                 # wrong type
-            "File:Quillan Light lamp room.png": (HTML, "image/png"),       # lies about its type
-            "File:Quillan Light from the sea.jpg": (b"GIF89a....", "image/jpeg"),
+            "File:Inubosaki Lighthouse.jpg": (HTML, "text/html"),                 # wrong type
+            "File:Inubosaki Lighthouse lamp room.png": (HTML, "image/png"),       # lies about its type
+            "File:Inubosaki Lighthouse from the sea.jpg": (b"GIF89a....", "image/jpeg"),
         }))
-        e = self.entry("Quillan Light")
+        e = self.entry("Inubosaki Lighthouse")
         r = self.fetch(e["id"])
         ph = self.photos_of(e["id"], r["trip"])
         self.assertEqual([self.stored(p["file"]) for p in ph], [jpg("harbour"), jpg("cliffs")])
@@ -286,7 +286,7 @@ class EntryFetchTests(PhotoBase):
     def test_all_downloads_rejected_means_none_found(self):
         bad = {t: (HTML, "text/html") for t in quillan_net().files}
         self.net(quillan_net(files=bad))
-        e = self.entry("Quillan Light")
+        e = self.entry("Inubosaki Lighthouse")
         r = self.fetch(e["id"])
         self.assertEqual(r["result"]["status"], "none")
         self.assertEqual(self.images(), [])
@@ -303,9 +303,9 @@ class EntryFetchTests(PhotoBase):
         self.assertRaises(photos.FetchError, photos.http_get, "http://example.invalid/", 10)
 
     def test_size_cap(self):
-        big = {"File:Quillan Light.jpg": (JPG + b"\x00" * photos.MAX_IMAGE_BYTES, "image/jpeg")}
+        big = {"File:Inubosaki Lighthouse.jpg": (JPG + b"\x00" * photos.MAX_IMAGE_BYTES, "image/jpeg")}
         self.net(quillan_net(files=big))
-        e = self.entry("Quillan Light")
+        e = self.entry("Inubosaki Lighthouse")
         ph = self.photos_of(e["id"], self.fetch(e["id"])["trip"])
         self.assertEqual(len(ph), 4)  # the oversized lead image was skipped
         self.assertTrue(all(len(self.stored(p["file"])) < 1000 for p in ph))
@@ -324,7 +324,7 @@ class EntryFetchTests(PhotoBase):
 class TripSyncTests(PhotoBase):
     def test_sync_skips_and_reports(self):
         fake = self.net(quillan_net())
-        a = self.entry("Quillan Light")
+        a = self.entry("Inubosaki Lighthouse")
         b = self.entry("Has upload")
         self.upload(self.slug, "photo", b["id"], "mine.jpg", jpg("mine"))
         c = self.entry("No location", lat=None, lng=None)
@@ -356,7 +356,7 @@ class TripSyncTests(PhotoBase):
 
     def test_sync_includes_ideas(self):
         self.net(quillan_net())
-        idea = self.ok("POST", self.base + "/ideas", {"title": "Quillan Light", "lat": 14.0, "lng": -38.0}, 201)["item"]
+        idea = self.ok("POST", self.base + "/ideas", {"title": "Inubosaki Lighthouse", "lat": 14.0, "lng": -38.0}, 201)["item"]
         r = self.ok("POST", self.base + "/fetch-photos")
         self.assertEqual((r["summary"]["entries"], r["summary"]["fetched"]), (1, 1))
         self.assertEqual(len(r["trip"]["ideas"][0]["photos"]), 5)
@@ -365,7 +365,7 @@ class TripSyncTests(PhotoBase):
     def test_sync_survives_a_failing_entry(self):
         good = self.net(quillan_net())
         a = self.entry("Broken lookup", lat=15.0, lng=-39.0)
-        b = self.entry("Quillan Light")
+        b = self.entry("Inubosaki Lighthouse")
 
         def route(url, *rest, **kw):
             if "15.000000" in url:
@@ -382,7 +382,7 @@ class TripSyncTests(PhotoBase):
         r = self.ok("POST", self.base + "/fetch-photos")
         self.assertEqual(r["summary"]["entries"], 0)
         self.assertEqual(self.req("POST", "/api/trips/no-such-trip/fetch-photos")[0], 404)
-        e = self.entry("Quillan Light")
+        e = self.entry("Inubosaki Lighthouse")
         self.srv.httpd.app.fetch_lock.acquire()
         try:
             self.assertEqual(self.req("POST", self.base + "/fetch-photos")[0], 409)
@@ -414,7 +414,7 @@ class Throttle:
 class RateLimitTests(PhotoBase):
     def test_429_then_200_is_retried_and_fetched(self):
         t = self.net(Throttle(quillan_net(), "generator=geosearch", 1))
-        e = self.entry("Quillan Light")
+        e = self.entry("Inubosaki Lighthouse")
         r = self.fetch(e["id"])
         self.assertEqual((r["result"]["status"], r["result"]["fetched"]), ("fetched", 5))
         self.assertEqual(t.refused, 1)
@@ -422,14 +422,14 @@ class RateLimitTests(PhotoBase):
 
     def test_backoff_steps_and_503(self):
         t = self.net(Throttle(quillan_net(), "list=geosearch", 3, status=503))
-        e = self.entry("Quillan Light")
+        e = self.entry("Inubosaki Lighthouse")
         self.assertEqual(self.fetch(e["id"])["result"]["status"], "fetched")
         self.assertEqual(t.refused, 3)
         self.assertEqual(self.waits, [2.25, 4.25, 8.25])
 
     def test_retry_after_is_honoured_and_capped(self):
         self.net(Throttle(quillan_net(), "upload.wikimedia.org", 1, retry_after=7.0))
-        e = self.entry("Quillan Light")
+        e = self.entry("Inubosaki Lighthouse")
         self.assertEqual(self.fetch(e["id"])["result"]["fetched"], 5)
         self.assertEqual(self.waits, [7.0] * 5)  # one 429 per image, each waits what the header said
         del self.waits[:]
@@ -441,7 +441,7 @@ class RateLimitTests(PhotoBase):
     def test_four_429s_fail_the_entry_and_sync_moves_on(self):
         good = quillan_net()
         a = self.entry("Throttled place", lat=15.0, lng=-39.0)
-        b = self.entry("Quillan Light")
+        b = self.entry("Inubosaki Lighthouse")
         t = self.net(Throttle(good, "15.000000", 99))
         r = self.ok("POST", self.base + "/fetch-photos")
         self.assertEqual((r["summary"]["failed"], r["summary"]["fetched"]), (1, 1))
@@ -457,7 +457,7 @@ class RateLimitTests(PhotoBase):
         # Images are normally skipped one by one on error, but a rate limit
         # that outlasts the retries stops the entry: no partial set is stored.
         self.net(Throttle(quillan_net(), "upload.wikimedia.org", 99))
-        e = self.entry("Quillan Light")
+        e = self.entry("Inubosaki Lighthouse")
         r = self.fetch(e["id"])
         self.assertEqual(r["result"]["status"], "error")
         self.assertEqual(len(self.waits), 3)
@@ -465,8 +465,8 @@ class RateLimitTests(PhotoBase):
         self.assertEqual(self.images(), [])
 
     def test_sync_counts_entries_that_succeed_after_a_retry_as_fetched(self):
-        a = self.entry("Quillan Light")
-        b = self.entry("Quillan Light again", lat=14.0, lng=-38.0)
+        a = self.entry("Inubosaki Lighthouse")
+        b = self.entry("Inubosaki Lighthouse again", lat=14.0, lng=-38.0)
         self.net(Throttle(quillan_net(), "upload.wikimedia.org", 2))
         r = self.ok("POST", self.base + "/fetch-photos")
         self.assertEqual(r["summary"], {"entries": 2, "fetched": 2, "skipped": 0, "none": 0, "failed": 0,
@@ -475,8 +475,8 @@ class RateLimitTests(PhotoBase):
         self.assertEqual(len(self.photos_of(b["id"], r["trip"])), 5)
 
     def test_sync_pauses_between_entries(self):
-        self.entry("Quillan Light")
-        self.entry("Quillan Light again")
+        self.entry("Inubosaki Lighthouse")
+        self.entry("Inubosaki Lighthouse again")
         self.entry("No location", lat=None, lng=None)
         self.net(quillan_net())
         self.assertEqual(SYNC_PAUSE, 2.0)
@@ -567,33 +567,33 @@ class GoogleSourceTests(PhotoBase):
     def test_google_used_when_key_set(self):
         self.assertEqual(self.ok("GET", "/api/config")["photo_source"], "google")
         fake = self.net(FakeNet(google_places=[{
-            "id": "abc", "displayName": {"text": "Quillan Light"},
+            "id": "abc", "displayName": {"text": "Inubosaki Lighthouse"},
             "googleMapsUri": "https://maps.google.com/?cid=1",
             "photos": [{"name": "places/abc/photos/p%d" % i,
                         "authorAttributions": [{"displayName": "A. Walker"}]} for i in range(12)]
             + [{"name": "../../evil"}]}]))
-        e = self.entry("Quillan Light")
+        e = self.entry("Inubosaki Lighthouse")
         r = self.fetch(e["id"])
         self.assertEqual((r["result"]["fetched"], r["result"]["source"]), (9, "google"))
         ph = self.photos_of(e["id"], r["trip"])
         self.assertEqual(ph[0]["source"], "google")
         self.assertEqual(ph[0]["source_url"], "https://maps.google.com/?cid=1")
-        self.assertEqual(ph[0]["caption"], "Quillan Light (photo: A. Walker)")
+        self.assertEqual(ph[0]["caption"], "Inubosaki Lighthouse (photo: A. Walker)")
         self.assertEqual(fake.hosts(), {"places.googleapis.com"})  # Wikimedia not contacted
         self.assertTrue(all("key=" not in u for u in fake.urls))  # the key travels in a header only
         self.assertTrue(all("test-key" not in json.dumps(p) for p in ph))
 
     def test_google_requests_are_retried_too(self):
-        fake = FakeNet(google_places=[{"id": "abc", "displayName": {"text": "Quillan Light"},
+        fake = FakeNet(google_places=[{"id": "abc", "displayName": {"text": "Inubosaki Lighthouse"},
                                        "photos": [{"name": "places/abc/photos/p1"}]}])
         t = self.net(Throttle(fake, "places.googleapis.com", 1, retry_after=3.0))
-        r = self.fetch(self.entry("Quillan Light")["id"])
+        r = self.fetch(self.entry("Inubosaki Lighthouse")["id"])
         self.assertEqual((r["result"]["status"], r["result"]["fetched"]), ("fetched", 1))
         self.assertEqual((t.refused, self.waits), (2, [3.0, 3.0]))  # the search and the photo
 
     def test_google_without_results(self):
         self.net(FakeNet(google_places=[]))
-        e = self.entry("Quillan Light")
+        e = self.entry("Inubosaki Lighthouse")
         self.assertEqual(self.fetch(e["id"])["result"]["status"], "none")
 
 
@@ -601,7 +601,7 @@ class NoKeyTests(PhotoBase):
     def test_google_never_contacted_without_key(self):
         self.assertEqual(self.ok("GET", "/api/config")["photo_source"], "wikimedia")
         fake = self.net(quillan_net())
-        self.fetch(self.entry("Quillan Light")["id"])
+        self.fetch(self.entry("Inubosaki Lighthouse")["id"])
         self.ok("POST", self.base + "/fetch-photos")
         self.assertNotIn("places.googleapis.com", fake.hosts())
 

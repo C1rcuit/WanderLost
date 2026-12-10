@@ -19,35 +19,35 @@ def entry(eid, title, time="", **kw):
     return e
 
 
-def fixture_trip(slug="quillan", name="Isle of Quillan (fictional)"):
+def fixture_trip(slug="japan", name="Japan sample trip"):
     return {
-        "slug": slug, "name": name, "summary": "A week on an invented island", "start_date": "2030-05-10",
+        "slug": slug, "name": name, "summary": "A week of invented plans in Japan", "start_date": "2030-05-10",
         "end_date": "2030-05-12", "notes": "",
         "days": [
-            {"id": "d-1", "date": "2030-05-10", "title": "Arrival in Harbourtown", "notes": "", "entries": [
-                entry("e-1", "Gullwing Inn", "12:00", end_time="13:00", address="1 Quay Lane, Harbourtown",
-                      notes="Ask for a room; sea view, if possible.\nSecond line", lat=14.0, lng=-38.0,
+            {"id": "d-1", "date": "2030-05-10", "title": "Arrival in Tokyo", "notes": "", "entries": [
+                entry("e-1", "Example Inn Shinjuku", "12:00", end_time="13:00", address="Nishi-Shinjuku, Tokyo",
+                      notes="Ask for a room; sea view, if possible.\nSecond line", lat=35.69, lng=139.695,
                       country_code="QX", tags=["lodging", "sea-view"], confirmation="INN-01", category="lodging"),
-                entry("e-2", "Mossgate Market", "", place_name="Mossgate Square",
+                entry("e-2", "Nishiki Market", "", place_name="Nishiki Ichiba",
                       description="A covered market from the (invented) Zürich-era guild."),
                 entry("e-3", "Night ferry", "23:30", end_time="01:15"),
             ]},
             {"id": "d-2", "date": "", "title": "Some day", "notes": "", "entries": [
-                entry("e-4", "Undated harbour walk", "10:00"),
+                entry("e-4", "Undated Tokyo walk", "10:00"),
             ]},
         ],
-        "ideas": [entry("e-5", "Lighthouse idea", "", notes="Maybe the harbour light")],
+        "ideas": [entry("e-5", "Lighthouse idea", "", notes="Maybe the Tokyo Tower view")],
         "flights": [
             {"id": "f-1", "airline": "Example Air", "flight_number": "EX 101", "from_airport": "Sample City",
-             "to_airport": "Quillan Field", "depart": "2030-05-10T07:15", "arrive": "2030-05-10T10:20",
+             "to_airport": "Haneda", "depart": "2030-05-10T07:15", "arrive": "2030-05-10T10:20",
              "confirmation": "PNR1", "seat": "12A", "notes": "", "attachments": []},
             {"id": "f-2", "airline": "Example Air", "flight_number": "EX 900", "from_airport": "Far East Field",
-             "to_airport": "Quillan Field", "depart": "2030-05-12T23:00", "arrive": "2030-05-12T21:00",
+             "to_airport": "Haneda", "depart": "2030-05-12T23:00", "arrive": "2030-05-12T21:00",
              "confirmation": "", "seat": "", "notes": "Crosses the date line", "attachments": []},
         ],
         "reservations": [
-            {"id": "r-1", "kind": "lodging", "title": "Gullwing Inn", "provider": "Example Stays",
-             "confirmation": "INN-01", "start": "2030-05-10", "end": "2030-05-12", "address": "1 Quay Lane",
+            {"id": "r-1", "kind": "lodging", "title": "Example Inn Shinjuku", "provider": "Example Stays",
+             "confirmation": "INN-01", "start": "2030-05-10", "end": "2030-05-12", "address": "Nishi-Shinjuku",
              "cost": "", "notes": "", "attachments": []},
         ],
         "expenses": [], "checklist": [], "documents": [],
@@ -61,7 +61,7 @@ class SearchUnitTests(unittest.TestCase):
         return search.fold(q)[0]
 
     def test_fields_and_anchors(self):
-        hits = search.search_trip(fixture_trip(), self.needle("harbour"))
+        hits = search.search_trip(fixture_trip(), self.needle("tokyo"))
         got = [(h["kind"], h["id"], h["field"]) for h in hits]
         self.assertEqual(got, [
             ("day", "d-1", "title"),
@@ -88,9 +88,9 @@ class SearchUnitTests(unittest.TestCase):
     def test_every_searchable_kind(self):
         t = fixture_trip()
         cases = {
-            "sea-view": ("e-1", "tags"), "mossgate square": ("e-2", "place_name"), "INN-01": ("e-1", "confirmation"),
+            "sea-view": ("e-1", "tags"), "nishiki ichiba": ("e-2", "place_name"), "INN-01": ("e-1", "confirmation"),
             "EX 101": ("f-1", "flight_number"), "far east": ("f-2", "from_airport"), "date line": ("f-2", "notes"),
-            "example stays": ("r-1", "provider"), "invented island": ("quillan", None),
+            "example stays": ("r-1", "provider"), "invented plans": ("japan", None),
         }
         for q, (oid, field) in cases.items():
             hits = search.search_trip(t, self.needle(q))
@@ -139,7 +139,7 @@ class SearchApiTests(Base):
         return slug, day["id"]
 
     def test_grouped_by_trip_in_trip_order(self):
-        b, _ = self.make("Second trip (fictional)", "2031-01-01", title="Old Signal Tower")
+        b, _ = self.make("Second trip (fictional)", "2031-01-01", title="Signal tower")
         a, day = self.make("First trip (fictional)", "2030-01-01", title="Signal hill", notes="towers")
         self.ok("POST", "/api/trips/%s/flights" % a, {"airline": "Signal Air", "flight_number": "SG 1"}, 201)
         self.ok("POST", "/api/trips/%s/reservations" % a, {"title": "Signal lodge", "kind": "lodging"}, 201)
@@ -234,7 +234,7 @@ class CalendarUnitTests(unittest.TestCase):
             self.assertEqual(ev["DTSTAMP"], "20300102T030405Z")
         uids = [ev["UID"] for ev in events(text)]
         self.assertEqual(len(uids), len(set(uids)))
-        self.assertIn("e-1@quillan.wanderlost", uids)
+        self.assertIn("e-1@japan.wanderlost", uids)
 
     def test_what_becomes_an_event(self):
         evs = {ev["UID"].split("@")[0]: ev for ev in events(self.cal())}
@@ -266,7 +266,7 @@ class CalendarUnitTests(unittest.TestCase):
         evs = {ev["UID"].split("@")[0]: ev for ev in events(self.cal())}
         f1 = evs["f-1"]
         self.assertEqual((f1["DTSTART"], f1["DTEND"]), ("20300510T071500", "20300510T102000"))
-        self.assertEqual(f1["SUMMARY"], "Flight Example Air EX 101: Sample City → Quillan Field")
+        self.assertEqual(f1["SUMMARY"], "Flight Example Air EX 101: Sample City → Haneda")
         self.assertIn("Seat: 12A", f1["DESCRIPTION"])
         # Arrives "before" it leaves (local clocks across zones): no invalid DTEND,
         # the arrival is in the description instead.
@@ -278,10 +278,10 @@ class CalendarUnitTests(unittest.TestCase):
     def test_escaping(self):
         self.assertEqual(ics.escape_text("a,b;c\\d\ne\r\nf\rg"), "a\\,b\\;c\\\\d\\ne\\nf\\ng")
         evs = {ev["UID"].split("@")[0]: ev for ev in events(self.cal())}
-        self.assertEqual(evs["e-1"]["LOCATION"], "1 Quay Lane\\, Harbourtown")
+        self.assertEqual(evs["e-1"]["LOCATION"], "Nishi-Shinjuku\\, Tokyo")
         self.assertEqual(evs["e-1"]["DESCRIPTION"],
                          "Ask for a room\\; sea view\\, if possible.\\nSecond line\\nConfirmation: INN-01")
-        self.assertEqual(evs["e-1"]["GEO"], "14.000000;-38.000000")
+        self.assertEqual(evs["e-1"]["GEO"], "35.690000;139.695000")
 
     def test_folding(self):
         line = "SUMMARY:" + "é" * 100  # two octets each: a split must fall between characters
@@ -302,7 +302,7 @@ class CalendarUnitTests(unittest.TestCase):
 
     def test_long_names_fold_and_unfold(self):
         t = fixture_trip()
-        t["days"][0]["entries"][0]["title"] = "Gullwing Inn — " + "a long, long; title " * 8
+        t["days"][0]["entries"][0]["title"] = "Example Inn Shinjuku — " + "a long, long; title " * 8
         text = self.cal(t)
         for line in text.split("\r\n"):
             self.assertLessEqual(len(line.encode("utf-8")), 75)
@@ -338,8 +338,8 @@ class CalendarApiTests(Base):
         self.assertEqual(r.getheader("Cache-Control"), "no-store")
         text = body.decode("utf-8")
         evs = events(text)
-        # 10 sample entries on dated days, 2 flights, 1 reservation
-        self.assertEqual(len(evs), 13)
+        # 24 sample entries on dated days, 2 flights, 3 reservations
+        self.assertEqual(len(evs), 29)
         self.assertTrue(text.endswith("END:VCALENDAR\r\n"))
 
     def test_missing_trip_and_methods(self):

@@ -35,7 +35,7 @@ files and a no-build ES-module front end. There is no database: the data directo
 | `settings.py` | The app settings format (`settings.json`). |
 | `adminlog.py` | The admin panel's records: sign-ins, audit, issues, outbound calls, health. |
 | `assets.py` | The static tree in memory: fingerprinted URLs, ETags and gzip. |
-| `sample.py` | The fictional sample trip. |
+| `sample.py` | The sample trip: real places in Japan, invented plans. |
 
 ## Front end (`wanderlost/static/`)
 

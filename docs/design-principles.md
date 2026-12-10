@@ -1,8 +1,8 @@
 # Design principles
 
 1. **No personal information in the source.** The repository holds only code and obviously
-   fictional sample content. The sample's "Isle of Quillan" is invented, and its coordinates
-   are in open ocean. All user data lives in `DATA_DIR`, outside the code tree, and
+   sample content. The sample trip visits real places in Japan (Tokyo, Kyoto, Osaka) on an
+   invented itinerary, with placeholder hotels, an invented airline and SAMPLE confirmation codes. All user data lives in `DATA_DIR`, outside the code tree, and
    `.gitignore` excludes the default data folders.
 2. **Everything is editable.** Anything the app displays can be changed in the UI: trip name,
    dates, summary, notes, cover and caption; day titles, dates and notes; every entry field,

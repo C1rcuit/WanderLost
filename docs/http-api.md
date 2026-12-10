@@ -88,7 +88,7 @@ field saves carry the record's new `"version"`), and trusts the log over the cop
 | `GET /api/trips/<slug>/export` | | The trip as a ZIP download (streamed). See [Export, import and backup](export-import.md#export-import-and-backup) |
 | `GET /api/trips/<slug>/calendar.ics` | | The trip as an iCalendar download (`text/calendar`), see [Calendar file](features.md#calendar-file) |
 | `POST /api/import` | raw ZIP bytes | Add a trip from a trip ZIP. 201 with `{"trip", "result"}`, `result` being `{"slug", "name", "requested_slug", "renamed", "files", "skipped", "missing"}` (`missing`: files `trip.json` names that the archive lacked). 400 with `error` for a refused archive, 413 over `MAX_IMPORT_MB`; nothing is written either way |
-| `POST /api/sample` | | Add the fictional sample trip |
+| `POST /api/sample` | | Add the sample trip |
 
 **Files and share pages**
 

@@ -23,13 +23,13 @@ class EntryFieldTests(Base):
         return self.ok("POST", self.p("/days/%s/entries" % self.day["id"]), fields, 201)["item"]
 
     def test_new_entry_defaults(self):
-        e = self.add(title="Mossgate Market")
+        e = self.add(title="Nishiki Market")
         for k, v in {"rating": None, "tags": [], "place_name": "", "locality": "", "country_code": "",
                      "description": "", "description_source": ""}.items():
             self.assertEqual(e[k], v, k)
 
     def test_rating_and_tags_round_trip(self):
-        e = self.add(title="Mossgate Market")
+        e = self.add(title="Nishiki Market")
         url = self.p("/items/" + e["id"])
         d = self.ok("PATCH", url, {"rating": 4.5, "tags": [" Coffee ", "views", "coffee", ""]})["item"]
         self.assertEqual((d["rating"], d["tags"]), (4.5, ["Coffee", "views"]))
@@ -46,14 +46,14 @@ class EntryFieldTests(Base):
                     {"tags": "a,b"}, {"tags": [1]}, {"tags": ["x" * 41]}, {"tags": ["t%d" % i for i in range(31)]},
                     {"country_code": "PRT"}, {"country_code": 12}):
             self.assertEqual(self.req("PATCH", url, bad)[0], 400, bad)
-        d = self.ok("PATCH", url, {"country_code": "pt", "place_name": "Mossgate Market", "locality": "Harbourtown"})["item"]
-        self.assertEqual((d["country_code"], d["place_name"], d["locality"]), ("PT", "Mossgate Market", "Harbourtown"))
+        d = self.ok("PATCH", url, {"country_code": "pt", "place_name": "Nishiki Market", "locality": "Tokyo"})["item"]
+        self.assertEqual((d["country_code"], d["place_name"], d["locality"]), ("PT", "Nishiki Market", "Tokyo"))
 
     def test_older_entries_load_and_save_unchanged(self):
         path = os.path.join(self.dir, "trips", self.slug, "trip.json")
         old = {"format": "wanderlost-trip", "version": 1, "name": "Old file", "days": [
             {"id": "d-1", "date": "2027-05-10", "title": "", "notes": "", "map_view": None, "entries": [
-                {"id": "e-1", "title": "Harbour wall walk", "category": "activity", "lat": 14.0, "lng": -38.0,
+                {"id": "e-1", "title": "Sumida riverside walk", "category": "activity", "lat": 14.0, "lng": -38.0,
                  "notes": "Older entry", "photos": [], "attachments": [], "an_unknown_key": {"kept": True}}]}]}
         with open(path, "w") as f:
             json.dump(old, f)
@@ -63,7 +63,7 @@ class EntryFieldTests(Base):
         self.ok("PATCH", self.p("/items/e-1"), {"notes": "Edited"})
         e = self.disk(self.slug)["days"][0]["entries"][0]
         self.assertEqual((e["title"], e["category"], e["lat"], e["an_unknown_key"]),
-                         ("Harbour wall walk", "activity", 14.0, {"kept": True}))
+                         ("Sumida riverside walk", "activity", 14.0, {"kept": True}))
 
     def test_hand_edited_values_are_coerced(self):
         path = os.path.join(self.dir, "trips", self.slug, "trip.json")
@@ -88,34 +88,34 @@ class IdeasTests(Base):
         return "/api/trips/%s%s" % (self.slug, rest)
 
     def test_ideas_crud(self):
-        a = self.ok("POST", self.p("/ideas"), {"title": "Brindle Cove", "tags": ["beach"]}, 201)
-        self.assertEqual([i["title"] for i in a["trip"]["ideas"]], ["Brindle Cove"])
-        b = self.ok("POST", self.p("/ideas"), {"title": "Old Signal Tower", "index": 0}, 201)["item"]
-        self.assertEqual([i["title"] for i in self.ok("GET", self.p())["ideas"]], ["Old Signal Tower", "Brindle Cove"])
+        a = self.ok("POST", self.p("/ideas"), {"title": "Yoyogi Park", "tags": ["beach"]}, 201)
+        self.assertEqual([i["title"] for i in a["trip"]["ideas"]], ["Yoyogi Park"])
+        b = self.ok("POST", self.p("/ideas"), {"title": "Tokyo Tower", "index": 0}, 201)["item"]
+        self.assertEqual([i["title"] for i in self.ok("GET", self.p())["ideas"]], ["Tokyo Tower", "Yoyogi Park"])
         d = self.ok("PATCH", self.p("/items/" + b["id"]), {"lat": 14.06, "lng": -37.95, "rating": 3})["item"]
         self.assertEqual((d["lat"], d["rating"]), (14.06, 3))
         self.upload(self.slug, "photo", b["id"], "idea.jpg", JPG)
         self.ok("DELETE", self.p("/items/" + b["id"]))
         trip = self.ok("GET", self.p())
-        self.assertEqual([i["title"] for i in trip["ideas"]], ["Brindle Cove"])
+        self.assertEqual([i["title"] for i in trip["ideas"]], ["Yoyogi Park"])
         self.assertEqual(os.listdir(os.path.join(self.dir, "trips", self.slug, "images")), [])
         self.assertEqual(self.req("POST", self.p("/ideas"), {"bogus": 1})[0], 400)
 
     def test_ideas_move_to_and_from_days(self):
-        idea = self.ok("POST", self.p("/ideas"), {"title": "Brindle Cove"}, 201)["item"]
+        idea = self.ok("POST", self.p("/ideas"), {"title": "Yoyogi Park"}, 201)["item"]
         kept = self.ok("POST", self.p("/ideas"), {"title": "Later"}, 201)["item"]
-        self.ok("POST", self.p("/days/%s/entries" % self.day["id"]), {"title": "Gullwing Inn"}, 201)
+        self.ok("POST", self.p("/days/%s/entries" % self.day["id"]), {"title": "Example Inn"}, 201)
         t = self.ok("POST", self.p("/move"), {"id": idea["id"], "to": self.day["id"], "index": 0})["trip"]
-        self.assertEqual([e["title"] for e in t["days"][0]["entries"]], ["Brindle Cove", "Gullwing Inn"])
+        self.assertEqual([e["title"] for e in t["days"][0]["entries"]], ["Yoyogi Park", "Example Inn"])
         self.assertEqual([i["title"] for i in t["ideas"]], ["Later"])
         inn = t["days"][0]["entries"][1]
         t = self.ok("POST", self.p("/move"), {"id": inn["id"], "to": "ideas", "index": 0})["trip"]
-        self.assertEqual([i["title"] for i in t["ideas"]], ["Gullwing Inn", "Later"])
+        self.assertEqual([i["title"] for i in t["ideas"]], ["Example Inn", "Later"])
         t = self.ok("POST", self.p("/move"), {"id": kept["id"], "index": 0})["trip"]    # reorder within ideas
-        self.assertEqual([i["title"] for i in t["ideas"]], ["Later", "Gullwing Inn"])
+        self.assertEqual([i["title"] for i in t["ideas"]], ["Later", "Example Inn"])
         self.assertEqual(self.req("POST", self.p("/move"), {"id": self.day["id"], "to": "ideas", "index": 0})[0], 400)
         self.restart()
-        self.assertEqual([i["title"] for i in self.ok("GET", self.p())["ideas"]], ["Later", "Gullwing Inn"])
+        self.assertEqual([i["title"] for i in self.ok("GET", self.p())["ideas"]], ["Later", "Example Inn"])
 
 
 class DayActionTests(Base):
@@ -127,18 +127,18 @@ class DayActionTests(Base):
         return "/api/trips/%s%s" % (self.slug, rest)
 
     def test_duplicate_day_deep_copies_with_files(self):
-        d1 = self.ok("POST", self.p("/days"), {"date": "2027-05-10", "title": "Harbourtown"}, 201)["item"]
-        d2 = self.ok("POST", self.p("/days"), {"date": "2027-05-11", "title": "Lantern Point"}, 201)["item"]
+        d1 = self.ok("POST", self.p("/days"), {"date": "2027-05-10", "title": "Tokyo"}, 201)["item"]
+        d2 = self.ok("POST", self.p("/days"), {"date": "2027-05-11", "title": "Kyoto"}, 201)["item"]
         e = self.ok("POST", self.p("/days/%s/entries" % d1["id"]),
-                    {"title": "Mossgate Market", "travel": {"mode": "walk"}, "tags": ["food"], "rating": 4}, 201)["item"]
+                    {"title": "Nishiki Market", "travel": {"mode": "walk"}, "tags": ["food"], "rating": 4}, 201)["item"]
         self.upload(self.slug, "photo", e["id"], "market.jpg", JPG + b"market")
         self.upload(self.slug, "attachment", e["id"], "menu.pdf", PDF)
         res = self.ok("POST", self.p("/days/%s/duplicate" % d1["id"]), None, 201)
         trip, copy = res["trip"], res["item"]
         self.assertEqual([d["id"] for d in trip["days"]], [d1["id"], copy["id"], d2["id"]])
-        self.assertEqual((copy["title"], copy["date"]), ("Harbourtown", "2027-05-10"))
+        self.assertEqual((copy["title"], copy["date"]), ("Tokyo", "2027-05-10"))
         orig, dup = trip["days"][0]["entries"][0], copy["entries"][0]
-        self.assertEqual((dup["title"], dup["travel"]["mode"], dup["tags"], dup["rating"]), ("Mossgate Market", "walk", ["food"], 4))
+        self.assertEqual((dup["title"], dup["travel"]["mode"], dup["tags"], dup["rating"]), ("Nishiki Market", "walk", ["food"], 4))
         ids = [orig["id"], orig["photos"][0]["id"], orig["attachments"][0]["id"],
                dup["id"], dup["photos"][0]["id"], dup["attachments"][0]["id"], d1["id"], copy["id"]]
         self.assertEqual(len(set(ids)), len(ids), "every copied object needs a new id")

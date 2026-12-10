@@ -2,7 +2,7 @@
 
 **Who's here and live updates.** While a trip is open, the page tells the server every 15 seconds
 what it is looking at (a day or a section), and the trip header shows an initials avatar for each
-person viewing it, with a tooltip such as "viewing Day 3 — Rome" (the cluster appears once
+person viewing it, with a tooltip such as "viewing Day 4 — Kyoto" in the sample trip (the cluster appears once
 someone else is there). A lease lasts 45 seconds after its last heartbeat. A save by anyone lands
 on everyone's screen within a moment: the changed item is redrawn in place with a short "Grace
 changed this · just now" marker, and an item you are editing yourself is never swapped under you

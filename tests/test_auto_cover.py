@@ -169,10 +169,10 @@ class AutoCoverTests(AutoCoverBase):
         self.assertEqual(net.searches, [Q1 % "Lake Verrow", Q2 % "Lake Verrow", Q3 % "Lake Verrow"])
 
     def test_several_places_fall_back_to_the_first(self):
-        net = self.net(CoverNet({Q1 % "Quillan": [LANDSCAPE]}))
-        trip = self.create("Quillan & Port Ember")
+        net = self.net(CoverNet({Q1 % "Kyoto": [LANDSCAPE]}))
+        trip = self.create("Kyoto & Port Ember")
         self.assertIsNotNone(self.ok("GET", "/api/trips/" + trip["slug"])["cover"])
-        self.assertEqual(net.searches, [q % "Quillan Port Ember" for q in (Q1, Q2, Q3)] + [Q1 % "Quillan"])
+        self.assertEqual(net.searches, [q % "Kyoto Port Ember" for q in (Q1, Q2, Q3)] + [Q1 % "Kyoto"])
 
     def test_nothing_found_creates_the_trip_without_a_cover(self):
         net = self.net(CoverNet())
@@ -299,14 +299,14 @@ class CoverPlacesTests(unittest.TestCase):
     def test_names(self):
         cases = {
             "Lake Verrow & Port Ember 2027": ["Lake Verrow Port Ember", "Lake Verrow"],
-            "Trip to Quillan": ["Quillan"],
-            "Isle of Quillan road trip": ["Isle of Quillan"],
+            "Trip to Kyoto": ["Kyoto"],
+            "Isle of Awaji road trip": ["Isle of Awaji"],
             "New Port Ember weekend": ["New Port Ember"],
-            "Our honeymoon: Quillan": ["Quillan"],
+            "Our honeymoon: Kyoto": ["Kyoto"],
             "New Year's Eve in Port Ember": ["Port Ember"],
-            "Quillan, Verrow and Ember": ["Quillan Verrow Ember", "Quillan"],
+            "Kyoto, Verrow and Ember": ["Kyoto Verrow Ember", "Kyoto"],
             "Untitled trip": [], "Summer 2027": [], "": [], None: [],
-            'Quillan "incategory:X" -Verrow': ["Quillan incategory X Verrow", "Quillan incategory"],
+            'Kyoto "incategory:X" -Verrow': ["Kyoto incategory X Verrow", "Kyoto incategory"],
         }
         for name, want in cases.items():
             self.assertEqual(photos.cover_places(name), want, name)

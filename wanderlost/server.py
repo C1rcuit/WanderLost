@@ -3861,7 +3861,7 @@ def main(argv=None):
     if "-h" in argv or "--help" in argv:
         print(__doc__.strip().replace("WanderLost HTTP server", "python3 -m wanderlost [--sample [--serve]]\n\nWanderLost HTTP server", 1))
         return 0
-    # The fictional sample trip is the app's own, not the owner's data: a
+    # The sample trip is the app's own, not the owner's data: a
     # folder that was fresh before seeding still counts as a first run.
     fresh = not setupgate.holds_app_data(os.path.abspath(config.data_dir))
     if "--sample" in argv:

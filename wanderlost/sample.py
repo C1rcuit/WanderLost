@@ -1,7 +1,9 @@
-"""A clearly fictional sample trip for first runs, demos and tests.
+"""The sample trip for first runs, demos and tests: a week in Japan.
 
-Every name here is invented. The "Isle of Quillan" does not exist; its
-coordinates sit in open ocean so no pin lands on a real place.
+The places are real (Tokyo, Kyoto, Osaka and their sights, at their real
+coordinates); the itinerary, dates, bookings and costs are invented. Hotels
+and the airline are placeholders ("Example ..."), and confirmation codes
+start with SAMPLE, so nothing here is anyone's real booking.
 """
 
 import struct
@@ -9,10 +11,7 @@ import zlib
 
 from .store import new_id, now_iso
 
-SAMPLE_NAME = "Sample trip: Isle of Quillan (fictional)"
-
-# Open-ocean coordinates, chosen so the invented island touches no real place.
-BASE_LAT, BASE_LNG = 14.0, -38.0
+SAMPLE_NAME = "Sample trip: Japan"
 
 
 def _png(width, height, top, bottom):
@@ -30,16 +29,15 @@ def _png(width, height, top, bottom):
             + chunk(b"IDAT", raw) + chunk(b"IEND", b""))
 
 
-def _pt(dlat, dlng):
-    return round(BASE_LAT + dlat, 5), round(BASE_LNG + dlng, 5)
-
-
-def _entry(title, category, time, dlat=None, dlng=None, **kw):
+def _entry(title, category, time, lat=None, lng=None, **kw):
     e = {"id": new_id("entry"), "title": title, "category": category, "time": time,
          "end_time": "", "address": "", "lat": None, "lng": None, "notes": "", "cost": "",
          "confirmation": "", "link": "", "travel": None, "photos": [], "attachments": []}
-    if dlat is not None:
-        e["lat"], e["lng"] = _pt(dlat, dlng)
+    if lat is not None:
+        e["lat"], e["lng"] = lat, lng
+        e["country_code"] = "JP"
+        # The city is the last part of the address ("..., Kyoto").
+        e["locality"] = kw.get("address", "").rsplit(", ", 1)[-1] if kw.get("address") else ""
     e.update(kw)
     return e
 
@@ -63,76 +61,128 @@ def seed_sample(store):
 def create_sample(store):
     trip = store.create_trip({
         "name": SAMPLE_NAME,
-        "summary": "Sample data: three days on an invented island. Edit or delete anything.",
-        "start_date": "2027-05-10", "end_date": "2027-05-12",
-        "notes": "This trip is fictional sample content shipped with WanderLost.",
+        "summary": "Sample data: a week in Tokyo, Kyoto and Osaka. Edit or delete anything.",
+        "start_date": "2027-04-05", "end_date": "2027-04-11",
+        "notes": "This trip is sample content shipped with WanderLost: real places, invented plans.",
     })
     slug = trip["slug"]
-    cover_rel = store.save_file(slug, "images", "sample-cover.png", _png(960, 320, (38, 84, 124), (230, 180, 120)))
-    photo_rel = store.save_file(slug, "images", "sample-photo.png", _png(480, 320, (90, 140, 110), (210, 225, 200)))
-    note = ("Sample packing list (fictional)\n\n- Rain jacket\n- Walking shoes\n- Ferry tickets\n").encode()
+    cover_rel = store.save_file(slug, "images", "sample-cover.png", _png(960, 320, (196, 64, 72), (246, 214, 222)))
+    photo_rel = store.save_file(slug, "images", "sample-photo.png", _png(480, 320, (200, 120, 60), (245, 225, 190)))
+    note = ("Sample packing list\n\n- Walking shoes\n- IC transit card\n- Rail pass vouchers\n- Small towel\n").encode()
     note_rel = store.save_file(slug, "attachments", "sample-packing-list.txt", note)
+
+    tokyo_hotel = (35.6905, 139.6950)
+    kyoto_inn = (34.9990, 135.7780)
+    osaka_hotel = (34.6660, 135.5010)
 
     def fill(t):
         t["cover"] = {"id": new_id("photo"), "file": cover_rel, "caption": "Sample cover (generated gradient)"}
         t["days"] = [
-            _day("2027-05-10", "Arrival in Harbourtown", [
-                _entry("Quillan Field arrival", "airport", "10:30", 0.02, -0.06,
-                       address="Quillan Field, Isle of Quillan", notes="Sample entry."),
-                _entry("Gullwing Inn (check-in)", "lodging", "12:00", 0.0, 0.0,
-                       address="1 Quay Lane, Harbourtown", confirmation="SAMPLE-INN-01", cost="120 per night",
-                       travel={"mode": "taxi", "duration": "20 min", "note": ""}),
-                _entry("Mossgate Market", "food", "13:30", 0.004, 0.006, address="Market Square, Harbourtown",
-                       notes="Lunch stop.", travel={"mode": "walk", "duration": "8 min", "note": ""},
+            _day("2027-04-05", "Arrival in Tokyo", [
+                _entry("Haneda Airport arrival", "airport", "14:30", 35.5494, 139.7798,
+                       address="Haneda Airport, Ota City, Tokyo", notes="Sample entry."),
+                _entry("Example Stay Shinjuku (check-in)", "lodging", "16:30", *tokyo_hotel,
+                       address="Nishi-Shinjuku, Shinjuku City, Tokyo", confirmation="SAMPLE-TYO-01",
+                       cost="18,000 per night", travel={"mode": "train", "duration": "45 min", "note": ""}),
+                _entry("Omoide Yokocho", "food", "19:00", 35.6932, 139.6995, address="Nishi-Shinjuku, Tokyo",
+                       notes="Yakitori alley for a first dinner.",
+                       travel={"mode": "walk", "duration": "8 min", "note": ""}),
+            ]),
+            _day("2027-04-06", "Tokyo: Asakusa to Shibuya", [
+                _entry("Senso-ji", "activity", "09:00", 35.7148, 139.7967, address="Asakusa, Taito City, Tokyo",
+                       travel={"mode": "train", "duration": "35 min", "note": ""}),
+                _entry("Tokyo Skytree", "activity", "11:30", 35.7101, 139.8107, address="Oshiage, Sumida City, Tokyo",
+                       travel={"mode": "walk", "duration": "20 min", "note": "Across the Sumida River"}),
+                _entry("Shibuya Crossing", "activity", "17:30", 35.6595, 139.7005, address="Shibuya, Tokyo",
+                       travel={"mode": "train", "duration": "40 min", "note": ""}),
+            ]),
+            _day("2027-04-07", "Tokyo to Kyoto", [
+                _entry("Check out", "lodging", "08:30", *tokyo_hotel, address="Nishi-Shinjuku, Shinjuku City, Tokyo"),
+                _entry("Tokyo Station (Shinkansen)", "train station", "09:30", 35.6812, 139.7671,
+                       address="Marunouchi, Chiyoda City, Tokyo", confirmation="SAMPLE-RAIL-07",
+                       notes="Nozomi to Kyoto, about 2 h 15 min (sample entry).",
+                       travel={"mode": "train", "duration": "15 min", "note": ""}),
+                _entry("Kyoto Station", "train station", "11:45", 34.9858, 135.7588, address="Shimogyo Ward, Kyoto",
+                       travel={"mode": "train", "duration": "2 h 15 min", "note": "Shinkansen"}),
+                _entry("Example Ryokan Higashiyama (check-in)", "lodging", "15:00", *kyoto_inn,
+                       address="Higashiyama Ward, Kyoto", confirmation="SAMPLE-KYO-01", cost="32,000 per night",
+                       travel={"mode": "taxi", "duration": "15 min", "note": ""}),
+                _entry("Gion evening walk", "activity", "18:00", 35.0037, 135.7750, address="Gion, Kyoto",
+                       travel={"mode": "walk", "duration": "10 min", "note": "Along Hanamikoji"}),
+            ]),
+            _day("2027-04-08", "Kyoto", [
+                _entry("Fushimi Inari Taisha", "activity", "07:30", 34.9671, 135.7727, address="Fushimi Ward, Kyoto",
+                       notes="Go early, before the crowds.", travel={"mode": "train", "duration": "20 min", "note": ""}),
+                _entry("Kiyomizu-dera", "activity", "11:00", 34.9949, 135.7850, address="Higashiyama Ward, Kyoto",
+                       travel={"mode": "taxi", "duration": "15 min", "note": ""}),
+                _entry("Nishiki Market", "food", "13:30", 35.0050, 135.7649, address="Nakagyo Ward, Kyoto",
+                       notes="Lunch stop.", travel={"mode": "bus", "duration": "20 min", "note": ""},
                        photos=[{"id": new_id("photo"), "file": photo_rel, "caption": "Sample photo"}]),
-                _entry("Harbour wall walk", "activity", "16:00", -0.006, 0.01,
-                       travel={"mode": "walk", "duration": "15 min", "note": "Along the quay"}),
+                _entry("Arashiyama Bamboo Grove", "activity", "16:00", 35.0170, 135.6713, address="Ukyo Ward, Kyoto",
+                       travel={"mode": "train", "duration": "30 min", "note": ""}),
             ]),
-            _day("2027-05-11", "Lantern Point", [
-                _entry("Ferry to Lantern Point", "transport", "09:00", 0.001, 0.004,
-                       address="Ferry Pier, Harbourtown", confirmation="SAMPLE-FERRY-22", cost="18"),
-                _entry("Old Signal Tower", "activity", "11:00", 0.06, 0.05, address="Lantern Point",
-                       travel={"mode": "ferry", "duration": "45 min", "note": ""}),
-                _entry("Brindle Cove picnic", "food", "13:00", 0.045, 0.07,
-                       travel={"mode": "walk", "duration": "30 min", "note": "Coastal path"}),
-                _entry("Lantern Point Halt (coast railway)", "train station", "16:30", 0.05, 0.075,
-                       address="Lantern Point", notes="Train back to Harbourtown (sample entry).",
-                       travel={"mode": "walk", "duration": "10 min", "note": ""}),
+            _day("2027-04-09", "Kyoto to Osaka", [
+                _entry("Check out", "lodging", "09:00", *kyoto_inn, address="Higashiyama Ward, Kyoto"),
+                _entry("Kinkaku-ji", "activity", "10:00", 35.0394, 135.7292, address="Kita Ward, Kyoto",
+                       travel={"mode": "taxi", "duration": "25 min", "note": ""}),
+                _entry("Osaka Station", "train station", "13:30", 34.7025, 135.4959, address="Kita Ward, Osaka",
+                       notes="Special Rapid from Kyoto (sample entry).",
+                       travel={"mode": "train", "duration": "30 min", "note": ""}),
+                _entry("Example Stay Namba (check-in)", "lodging", "15:00", *osaka_hotel,
+                       address="Namba, Chuo Ward, Osaka", confirmation="SAMPLE-OSA-01", cost="16,000 per night",
+                       travel={"mode": "train", "duration": "15 min", "note": ""}),
+                _entry("Dotonbori", "food", "18:30", 34.6687, 135.5013, address="Dotonbori, Chuo Ward, Osaka",
+                       notes="Takoyaki and okonomiyaki.", travel={"mode": "walk", "duration": "5 min", "note": ""}),
             ]),
-            _day("2027-05-12", "Departure", [
-                _entry("Check out", "lodging", "09:00", 0.0, 0.0),
-                _entry("Quillan Field departure", "airport", "12:15", 0.02, -0.06,
-                       travel={"mode": "taxi", "duration": "20 min", "note": ""}),
+            _day("2027-04-10", "Osaka", [
+                _entry("Osaka Castle", "activity", "10:00", 34.6873, 135.5262, address="Chuo Ward, Osaka",
+                       travel={"mode": "train", "duration": "20 min", "note": ""}),
+                _entry("Kuromon Market", "food", "13:00", 34.6655, 135.5066, address="Nipponbashi, Chuo Ward, Osaka",
+                       travel={"mode": "train", "duration": "20 min", "note": ""}),
+            ]),
+            _day("2027-04-11", "Departure", [
+                _entry("Check out", "lodging", "08:30", *osaka_hotel, address="Namba, Chuo Ward, Osaka"),
+                _entry("Kansai Airport departure", "airport", "11:00", 34.4320, 135.2304,
+                       address="Kansai International Airport, Izumisano, Osaka",
+                       travel={"mode": "train", "duration": "50 min", "note": "Nankai rapi:t"}),
             ]),
         ]
         t["flights"] = [
             {"id": new_id("flight"), "airline": "Example Air (fictional)", "flight_number": "EX 101",
-             "from_airport": "Sample City", "depart": "2027-05-10T07:15", "to_airport": "Quillan Field",
-             "arrive": "2027-05-10T10:20", "confirmation": "SAMPLE1", "seat": "12A", "notes": "", "attachments": []},
+             "from_airport": "SFO", "depart": "2027-04-04T11:00", "to_airport": "HND",
+             "arrive": "2027-04-05T14:30", "confirmation": "SAMPLE1", "seat": "32A", "notes": "", "attachments": []},
             {"id": new_id("flight"), "airline": "Example Air (fictional)", "flight_number": "EX 102",
-             "from_airport": "Quillan Field", "depart": "2027-05-12T14:00", "to_airport": "Sample City",
-             "arrive": "2027-05-12T17:05", "confirmation": "SAMPLE1", "seat": "12A", "notes": "", "attachments": []},
+             "from_airport": "KIX", "depart": "2027-04-11T13:30", "to_airport": "SFO",
+             "arrive": "2027-04-11T07:15", "confirmation": "SAMPLE1", "seat": "32A",
+             "notes": "Crosses the date line: lands the same morning.", "attachments": []},
         ]
         t["reservations"] = [
-            {"id": new_id("reservation"), "kind": "lodging", "title": "Gullwing Inn", "provider": "",
-             "confirmation": "SAMPLE-INN-01", "start": "2027-05-10", "end": "2027-05-12",
-             "address": "1 Quay Lane, Harbourtown", "cost": "240 total", "notes": "Sample reservation.",
+            {"id": new_id("reservation"), "kind": "lodging", "title": "Example Stay Shinjuku", "provider": "",
+             "confirmation": "SAMPLE-TYO-01", "start": "2027-04-05", "end": "2027-04-07",
+             "address": "Nishi-Shinjuku, Shinjuku City, Tokyo", "cost": "36,000 total",
+             "notes": "Sample reservation.", "attachments": []},
+            {"id": new_id("reservation"), "kind": "lodging", "title": "Example Ryokan Higashiyama", "provider": "",
+             "confirmation": "SAMPLE-KYO-01", "start": "2027-04-07", "end": "2027-04-09",
+             "address": "Higashiyama Ward, Kyoto", "cost": "64,000 total", "notes": "Dinner and breakfast included.",
              "attachments": []},
+            {"id": new_id("reservation"), "kind": "lodging", "title": "Example Stay Namba", "provider": "",
+             "confirmation": "SAMPLE-OSA-01", "start": "2027-04-09", "end": "2027-04-11",
+             "address": "Namba, Chuo Ward, Osaka", "cost": "32,000 total", "notes": "", "attachments": []},
         ]
         t["checklist"] = [
-            {"id": new_id("todo"), "label": "Book the ferry to Lantern Point", "notes": "", "done": True},
-            {"id": new_id("todo"), "label": "Reserve a room at the Gullwing Inn", "notes": "", "done": True},
-            {"id": new_id("todo"), "label": "Pack the rain jacket",
-             "notes": "Harbourtown weather turns quickly (sample note).", "done": False},
+            {"id": new_id("todo"), "label": "Book the Shinkansen to Kyoto", "notes": "", "done": True},
+            {"id": new_id("todo"), "label": "Reserve the ryokan in Higashiyama", "notes": "", "done": True},
+            {"id": new_id("todo"), "label": "Load an IC card for trains and buses",
+             "notes": "Works on city transit in Tokyo, Kyoto and Osaka (sample note).", "done": False},
             {"id": new_id("todo"), "label": "Print the sample boarding passes", "notes": "", "done": False},
         ]
         t["expenses"] = [
             {"id": new_id("expense"), "label": "Example Air return flights", "category": "Flights",
-             "amount": 412.00, "currency": "USD", "status": "paid", "detail": "EX 101 and EX 102 (fictional fare)"},
-            {"id": new_id("expense"), "label": "Gullwing Inn, 2 nights", "category": "Lodging",
-             "amount": 240.00, "currency": "USD", "status": "planned", "detail": "Pay at check-in"},
-            {"id": new_id("expense"), "label": "Ferry to Lantern Point", "category": "Transport",
-             "amount": 18.00, "currency": "USD", "status": "paid", "detail": ""},
+             "amount": 1180.00, "currency": "USD", "status": "paid", "detail": "EX 101 and EX 102 (fictional fare)"},
+            {"id": new_id("expense"), "label": "Hotels and ryokan, 6 nights", "category": "Lodging",
+             "amount": 132000, "currency": "JPY", "status": "planned", "detail": "Three stays, pay at check-in"},
+            {"id": new_id("expense"), "label": "Shinkansen Tokyo to Kyoto", "category": "Transport",
+             "amount": 14170, "currency": "JPY", "status": "paid", "detail": "Reserved seat"},
         ]
         t["documents"] = [
             {"id": new_id("attachment"), "file": note_rel, "name": "sample-packing-list.txt",

@@ -160,14 +160,14 @@ or remove them: a missing version only makes the next stale save compare more ca
 ```jsonc
 {
   "id": "e-1a2b3c4d",
-  "title": "Old Signal Tower",
+  "title": "Kiyomizu-dera",
   "category": "activity",            // a name, coloured from the category registry (settings.json); any text is kept
   "time": "11:00",                   // "HH:MM" or ""
   "end_time": "",
   "address": "",
-  "lat": 14.06, "lng": -37.95,       // numbers, or null for no map pin
+  "lat": 34.9949, "lng": 135.785,    // numbers, or null for no map pin
   "notes": "",
-  "cost": "18",                      // free text, so currencies and "per night" can be included
+  "cost": "500 JPY",                 // free text, so currencies and "per night" can be included
   "confirmation": "",
   "link": "",                        // shown as a link if it starts with http(s)://
   "travel": {                        // travel from the PREVIOUS entry to this one, or null
@@ -176,8 +176,8 @@ or remove them: a missing version only makes the next stale save compare more ca
   "photos": [ /* photo objects */ ],
   "attachments": [ /* attachment objects */ ],
   // Optional, added in later versions; older files without them load and save unchanged.
-  "place_name": "Old Signal Tower",  // the name the map provider knows it by (photo fetch looks this up first)
-  "locality": "Port Quillan",        // town or city
+  "place_name": "Kiyomizu-dera",     // the name the map provider knows it by (photo fetch looks this up first)
+  "locality": "Kyoto",               // town or city
   "country_code": "",                // ISO 3166-1 alpha-2, upper case ("PT"), or ""
   "description": "",                 // fetched from Wikipedia (or typed); separate from notes
   "description_source": "",          // the article's URL
@@ -253,14 +253,14 @@ written to the file.
 { "id": "p-1a2b3c4d", "file": "images/1a2b3c4d-view.jpg", "caption": "" }
 
 // a fetched photo also records where it came from
-{ "id": "p-5e6f7a8b", "file": "images/5e6f7a8b-Old-Signal-Tower.jpg", "caption": "Old Signal Tower",
+{ "id": "p-5e6f7a8b", "file": "images/5e6f7a8b-Kiyomizu-dera.jpg", "caption": "Kiyomizu-dera",
   "source": "wikimedia",             // "wikimedia" or "google"; absent on uploaded photos
-  "source_url": "https://commons.wikimedia.org/wiki/File:Old_Signal_Tower.jpg" }  // the photo's page on the source
+  "source_url": "https://commons.wikimedia.org/wiki/File:Kiyomizu-dera.jpg" }  // the photo's page on the source
 
 // a photo copied from Immich
 { "id": "p-9c0d1e2f", "file": "images/9c0d1e2f-immich-1a2b3c4d.jpg", "caption": "",
   "source": "immich", "source_id": "1a2b3c4d-0000-4000-8000-000000000000",   // the Immich asset id
-  "lat": 14.01, "lng": -38.02 }      // present when the photo carried GPS
+  "lat": 34.995, "lng": 135.785 }    // present when the photo carried GPS
 
 { "id": "a-1a2b3c4d", "file": "attachments/1a2b3c4d-ticket.pdf", "name": "ticket.pdf",
   "type": "application/pdf", "size": 48213, "uploaded": "2030-01-01T12:00:00+00:00" }

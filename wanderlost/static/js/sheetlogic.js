@@ -5,23 +5,35 @@
  * Positions are the sheet's downward offset in pixels from fully open
  * (0 = full; larger = lower, less of the sheet showing). */
 
+/** The smallest step between the collapsed summary and the grip-only rest. */
+export const MIN_GAP = 24;
+
 /** The rests for a sheet `sheetH` tall in a page `pageH` tall, whose
  *  collapsed state shows `peekH`: { full, mid, collapsed }, mid null when it
- *  would sit too close to either end to be worth a stop. */
-export function snapPoints(sheetH, peekH, pageH) {
+ *  would sit too close to either end to be worth a stop. With `minH` (a
+ *  sheet that may go all the way down, showing only its grip, `minH`
+ *  tall) there is a fourth rest below collapsed: { ..., min }, null when
+ *  the summary is already about that small. */
+export function snapPoints(sheetH, peekH, pageH, minH) {
   const collapsed = Math.max(0, Math.round(sheetH - peekH));
   const mid = Math.round(sheetH - pageH * 0.5);
   const gap = 80;
-  return { full: 0, mid: mid > gap && mid < collapsed - gap ? mid : null, collapsed };
+  const out = { full: 0, mid: mid > gap && mid < collapsed - gap ? mid : null, collapsed };
+  if (minH != null) {
+    const min = Math.max(0, Math.round(sheetH - minH));
+    out.min = min > collapsed + MIN_GAP ? min : null;
+  }
+  return out;
 }
 
-/** The ordered offsets of those rests (full first). */
-export const restList = (s) => [s.full, s.mid, s.collapsed].filter((v) => v != null);
+/** The ordered offsets of those rests (full first, min last). */
+export const restList = (s) => [s.full, s.mid, s.collapsed, s.min].filter((v) => v != null);
 
 /** The name of the rest at this offset. */
 export function restName(s, y) {
   if (y === s.full) return 'full';
   if (s.mid != null && y === s.mid) return 'mid';
+  if (s.min != null && y === s.min) return 'min';
   return 'collapsed';
 }
 

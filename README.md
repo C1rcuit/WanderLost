@@ -100,10 +100,10 @@ built-in scheduler that keeps exchange rates, photos and flights current without
 
 ## Screenshots
 
-All screenshots show the app's own fictional sample trip (the invented "Isle of Quillan", set
-in open ocean) in the light theme, signed in as a demo account.
+All screenshots show the app's own sample trip (a week in Tokyo, Kyoto and Osaka: real places,
+invented plans and bookings) in the light theme, signed in as a demo account.
 
-![The Home screen: a map of every trip, with upcoming trips and flights in tiles on the left](docs/screenshots/home.png)
+![The Home screen: the globe turned to Japan with the sample trip's pins, and upcoming trips and flights in tiles on the left](docs/screenshots/home.png)
 *Home: every trip on one map, with what's coming up.*
 
 ![The Trips list: a stats strip above the sample trip's cover card, under Upcoming / Active](docs/screenshots/trips.png)
@@ -112,11 +112,11 @@ in open ocean) in the light theme, signed in as a demo account.
 ![The sample trip's view: cover band, section tabs and the Day 1 itinerary on the left; the map with numbered day-coloured pins and the pins-in-view list on the right](docs/screenshots/trip-view.png)
 *Trip view: itinerary and map side by side, pins numbered in travel order and coloured by day.*
 
-![The Flights tab's list panel: upcoming flights EX 101 and EX 102 with Add a flight, Export flights and Import flights buttons](docs/screenshots/flights-list.png)
+![The Flights tab on a phone: the sheet pulled up over the globe, with the next flight's card (EX 101, San Francisco to Tokyo), Add a flight, and the Upcoming / Previous list of boarding-pass cards](docs/screenshots/flights-list.png)
 *Flights: every flight across your trips. Without a FlightAware key, booked times only.*
 
-![A flight's details page: EX 101 from Sample City to Quillan Field, with departure and arrival cards, on-time performance and the booking](docs/screenshots/flights.png)
-*Flight details: departure, arrival, the booking it belongs to and tracked on-time history.*
+![A flight's details page: EX 101 from San Francisco to Tokyo Haneda, with the boarding pass, the booking, status, the flight timeline and departure and arrival cards](docs/screenshots/flights.png)
+*Flight details: boarding pass, status and timeline, departure and arrival, and the booking it belongs to.*
 
 ## Deployment
 
@@ -131,7 +131,7 @@ in open ocean) in the light theme, signed in as a demo account.
 
 ### Try it in a minute
 
-To see it with the fictional sample trip, in a throwaway directory, on this machine only:
+To see it with the sample trip (a week in Japan), in a throwaway directory, on this machine only:
 
 ```sh
 git clone <this repository> wanderlost && cd wanderlost

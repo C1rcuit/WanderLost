@@ -36,7 +36,7 @@ def asset(aid, local, lat=None, lng=None, kind="IMAGE", mime="image/jpeg", desc=
 
 
 ASSETS = {
-    A1: asset(A1, "2030-05-10T09:15:00.000Z", 14.01, -38.02, desc="Harbour wall at dawn"),
+    A1: asset(A1, "2030-05-10T09:15:00.000Z", 14.01, -38.02, desc="Sumida River at dawn"),
     A2: asset(A2, "2030-05-10T23:40:00.000Z"),                       # late evening, local clock
     A3: asset(A3, "2030-05-11T00:10:00.000Z", 14.2, -38.1),          # just past midnight: the next day
     HEIC: asset(HEIC, "2030-05-10T12:00:00.000Z", mime="image/heic"),
@@ -85,7 +85,7 @@ class FakeImmich:
             items = [ASSETS[A1]] if "harbour" in body["query"].lower() else []
             return self.json({"assets": {"items": items, "nextPage": None}})
         if path == "/albums":
-            return self.json([{"id": ALBUM, "albumName": "Quillan 2030", "assetCount": 3, "startDate": "2030-05-10T00:00:00.000Z"},
+            return self.json([{"id": ALBUM, "albumName": "Japan 2030", "assetCount": 3, "startDate": "2030-05-10T00:00:00.000Z"},
                               {"id": "not-a-uuid", "albumName": "Broken"}])
         if path == "/albums/" + ALBUM:
             return self.json({"id": ALBUM, "assets": [ASSETS[A1], ASSETS[A3]]})
@@ -121,7 +121,7 @@ class ImmichBase(Base):
             p.start()
             self.addCleanup(p.stop)
         self.fake = self.net(FakeImmich())
-        self.slug = self.new_trip("Isle of Quillan (fictional)")["slug"]
+        self.slug = self.new_trip("Japan sample trip")["slug"]
         self.base = "/api/trips/" + self.slug
         self.day = self.ok("POST", self.base + "/days", {"title": "Day", "date": "2030-05-10"}, 201)["item"]
         self.entry = self.ok("POST", "%s/days/%s/entries" % (self.base, self.day["id"]), {"title": "Harbour"}, 201)["item"]
@@ -217,7 +217,7 @@ class BrowseTests(ImmichBase):
 
     def test_album_and_album_list(self):
         albums = self.ok("GET", "/api/immich/albums")["albums"]
-        self.assertEqual(albums, [{"id": ALBUM, "name": "Quillan 2030", "count": 3, "start": "2030-05-10T00:00:00.000Z", "end": None}])
+        self.assertEqual(albums, [{"id": ALBUM, "name": "Japan 2030", "count": 3, "start": "2030-05-10T00:00:00.000Z", "end": None}])
         d = self.ok("GET", "/api/immich/photos?album=" + ALBUM)
         self.assertEqual([p["id"] for p in d["photos"]], [A1, A3])
         self.assertEqual(self.fake.calls[-1][3]["albumIds"], [ALBUM])
@@ -267,7 +267,7 @@ class CopyTests(ImmichBase):
         self.assertEqual(d["result"], {"entry": self.entry["id"], "added": 2, "skipped": [], "failed": []})
         p1, p2 = self.photos_now()
         self.assertEqual((p1["source"], p1["source_id"], p1["lat"], p1["lng"]), ("immich", A1, 14.01, -38.02))
-        self.assertEqual(p1["caption"], "Harbour wall at dawn")
+        self.assertEqual(p1["caption"], "Sumida River at dawn")
         self.assertEqual((p2["source"], p2["source_id"]), ("immich", A2))
         self.assertNotIn("lat", p2)
         self.assertTrue(p1["file"].startswith("images/") and p1["file"].endswith(".jpg"))

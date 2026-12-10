@@ -72,6 +72,24 @@ class SheetLogicTests(unittest.TestCase):
         self.assertEqual(self.run_logic("S.velocity([[500, 0], [480, 50], [400, 100], [300, 150]])"), -1.8)   # the last 100 ms
         self.assertEqual(self.run_logic("S.velocity([[500, 0]])"), 0)
 
+    def test_grip_only_rest_below_collapsed(self):
+        # Home's sheet (minimal): a 24px grip gives a fourth rest, 640 - 24 = 616.
+        self.assertEqual(self.run_logic("S.snapPoints(640, 230, 690, 24)"),
+                         {"full": 0, "mid": 295, "collapsed": 410, "min": 616})
+        # A summary already about grip-sized leaves no room for it.
+        self.assertIsNone(self.run_logic("S.snapPoints(640, 40, 690, 24)")["min"])
+        # Without minH the shape is as before (Flights).
+        self.assertNotIn("min", self.run_logic("S.snapPoints(640, 230, 690)"))
+        s = "{ full: 0, mid: 295, collapsed: 410, min: 616 }"
+        self.assertEqual(self.run_logic("S.restList(%s)" % s), [0, 295, 410, 616])
+        self.assertEqual(self.run_logic("S.restName(%s, 616)" % s), "min")
+        self.assertEqual(self.run_logic("S.restName(%s, 410)" % s), "collapsed")
+        # Swiping down past collapsed lands on min; a slow release near it too; a flick up goes back.
+        self.assertEqual(self.run_logic("S.pickSnap(%s, 450, 0.9)" % s), 616)
+        self.assertEqual(self.run_logic("S.pickSnap(%s, 560, 0)" % s), 616)
+        self.assertEqual(self.run_logic("S.pickSnap(%s, 600, -0.9)" % s), 410)
+        self.assertEqual(self.run_logic("S.rubber(700, 0, 616)"), 644)
+
     def test_who_takes_a_drag(self):
         cases = [
             # (description, args, owner)
@@ -263,6 +281,39 @@ class SheetWiringTests(unittest.TestCase):
         self.assertIn("clearInterval(sheetTick); sheetTick = 0;", self.flights)
         self.assertIn("if (sheet) { sheet.destroy(); sheet = null; }", self.flights)
         self.assertIn("if (sheet) { sheet.destroy(); sheet = null; }", self.home)
+
+    def test_home_sheet_goes_down_to_its_grip(self):
+        lay = body(self.sheet, "  function layout() {")
+        self.assertIn("snapPoints(sheetH, peekH, H, opts.minimal ? grip.offsetHeight : null)", lay)
+        self.assertIn("(rest === 'min' && rests.min == null)", lay)
+        st = body(self.sheet, "  function settle(name, animate) {")
+        self.assertIn("const down = name === 'collapsed' || name === 'min';", st)
+        self.assertIn("if ((rest === 'collapsed' || rest === 'min') && !drag) { setPeek(true); layout(); }", st)
+        self.assertIn("minimal: true,", self.home)
+        self.assertNotIn("minimal", self.flights)   # Flights keeps its three rests
+        # Picking a tile in the bar raises a grip-only sheet to show it.
+        self.assertIn("if (sheet.rest === 'min') sheet.go('collapsed');", body(self.home, "function tileBar(tiles, first) {"))
+
+    def test_home_globe_follows_the_sheet(self):
+        inset = body(self.home, "function sheetInset() {")
+        self.assertIn("if (!sheet || !sheet.active() || !map) return null;", inset)   # phones only
+        self.assertIn("bottom: Math.max(0, Math.min(sheet.visible(), map.clientHeight - 120))", inset)
+        self.assertIn("fillDesktop: true, padding: sheetInset,", self.home)
+        self.assertIn("onRest: () => { measurePad(); if (homeMap && homeMap.inset) homeMap.inset(); },", self.home)
+        face = body(self.home, "function globeFace(G, g, trips) {")
+        self.assertIn("map.easeTo({ padding: p, zoom, duration: G.motion(300) });", face)
+        self.assertIn("G.logic.fitZoom(box.clientWidth, box.clientHeight - p.bottom, wholeZoom, map.getCenter().lat)", face)
+        self.assertIn("} else face.inset();", self.home)
+
+    def test_page_is_the_dynamic_viewport_in_a_browser_tab(self):
+        # body's base min-height: 100vh (the toolbar-hidden height in Safari) must not
+        # stretch the Home/Flights page past the visible viewport, or the bar sinks under it.
+        rule = re.search(r"body:has\(> #app\.home-page\) \{([^}]*)\}", self.css).group(1)
+        self.assertIn("min-height: 0;", rule)
+        self.assertIn("height: 100vh; height: 100dvh;", rule)   # vh first: the fallback
+        bar = re.search(r"\.wl-sheet-bar \{([^}]*)\}", self.css).group(1)
+        self.assertIn("bottom: 0;", bar)
+        self.assertIn("env(safe-area-inset-bottom, 0px)", bar)
 
     def test_sheet_text_goes_through_text_nodes(self):
         for src in (self.sheet, body(self.flights, "function flightCard("), body(self.flights, "function sheetDetail(")):

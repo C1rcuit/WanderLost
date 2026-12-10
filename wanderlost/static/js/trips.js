@@ -50,7 +50,7 @@ export async function showTrips() {
     el('span', { class: 'spacer' }), importButton(), btn('+ New trip', newTrip, 'primary'));
   if (!trips.length) {
     fill(app, head, el('div', { class: 'empty' },
-      el('p', {}, 'No trips yet. Create one, or add the fictional sample trip to look around.'),
+      el('p', {}, 'No trips yet. Create one, or add the sample trip to look around.'),
       el('div', { class: 'row' }, btn('+ New trip', newTrip, 'primary'), importButton(),
         btn('Add sample trip', async () => {
           try { const t = await api('POST', '/sample'); location.hash = '#/trip/' + t.slug; } catch (e) { toast(e.message, true); }

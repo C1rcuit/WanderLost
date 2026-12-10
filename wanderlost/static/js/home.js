@@ -42,7 +42,7 @@ const CHOICE_KEY = 'wl-home-basemap';
 const FOLD_KEY = 'wl-home-folded';
 
 // The map, whichever renderer drew it (globeFace or flatFace): { setBasemap(name),
-// ring(entry | null), you(here, accuracy), frame(here, entry), centre(here), remove() }.
+// ring(entry | null), you(here, accuracy), frame(here, entry), centre(here), inset() (globe only), remove() }.
 let homeMap = null;
 let pad = { tl: [30, 30], br: [30, 30] }; // map padding that keeps clear of the tiles
 let now = null;         // the on-trip tile: { trip, today, stop, body, line, locBtn, dirLink }
@@ -342,7 +342,7 @@ function drawHomeMap(trips) {
       const cur = now && now.trip;
       const focus = cur ? G.logic.tripFocus(pinPoints([cur])) : null;
       return G.openGlobe(node, {
-        config: state.config, basemap: homeBasemap(), mode: 'home', spin: !focus, fillDesktop: true,
+        config: state.config, basemap: homeBasemap(), mode: 'home', spin: !focus, fillDesktop: true, padding: sheetInset,
         view: focus ? { center: focus.center, zoom: G.logic.HOME_VIEW.zoom } : G.logic.HOME_VIEW,
         onBasemap: (name) => saveChoice(localStorage, CHOICE_KEY, name),
         locate: geoApi() ? () => startGeo('center') : null,
@@ -351,7 +351,7 @@ function drawHomeMap(trips) {
         try { face = globeFace(G, g, trips); } catch (e) { g.remove(); throw e; }
         if (focus && focus.bounds) {
           g.ready.then(() => g.map.fitBounds(focus.bounds, { padding: padding(), maxZoom: 10, duration: G.motion(1200) }));
-        }
+        } else face.inset();  // phones: the whole globe in the part above the sheet
         done(face);
       });
     })
@@ -373,6 +373,17 @@ const pinPoints = (trips) => trips.flatMap((t) => (t.days || []).flatMap((d) => 
 
 /** The tiles' padding (measurePad) in MapLibre's shape. */
 const padding = () => ({ left: pad.tl[0], top: pad.tl[1], right: pad.br[0], bottom: pad.br[1] });
+
+/** On phones, the camera padding that centres the globe in the part of the
+ *  map above the sheet (and its bar) at whatever rest it is: raised at
+ *  half, nearly centred with only the grip showing. Exact, unlike the
+ *  framing padding, but never so large that no map is left. Null off
+ *  phones (the desktop globe keeps its own centring). */
+function sheetInset() {
+  const map = $('#home-map');
+  if (!sheet || !sheet.active() || !map) return null;
+  return { top: 0, left: 0, right: 0, bottom: Math.max(0, Math.min(sheet.visible(), map.clientHeight - 120)) };
+}
 
 const EMPTY = { type: 'FeatureCollection', features: [] };
 
@@ -408,6 +419,7 @@ function globeFace(G, g, trips) {
       .setLngLat(f.geometry.coordinates.slice()).setDOMContent(pinPopup(t, d, r.di, d.entries[r.ei])).addTo(map);
   });
   G.pointerOver(map, ['home-pins']);
+  const wholeZoom = map.getZoom();  // the opening zoom: the whole globe in view
   return {
     setBasemap: g.setBasemap,
     ring(e) {
@@ -433,6 +445,19 @@ function globeFace(G, g, trips) {
       g.stopSpin();
       map.easeTo({ center: [here.lng, here.lat], zoom: Math.max(map.getZoom(), 15), duration: G.motion(1000) });
     },
+    /** The sheet moved: keep the centre in the middle of the map above it.
+     *  While the globe is shown whole (not zoomed in past its opening
+     *  zoom), it also shrinks to fit that part (fitZoom) and grows back as
+     *  the sheet goes down: MapLibre will not lift a globe taller than the
+     *  space above the sheet off its centre far enough to clear it. */
+    inset() {
+      const p = sheetInset();
+      if (!p) return;
+      const box = map.getContainer();
+      const whole = map.getZoom() <= wholeZoom + 0.01;
+      const zoom = whole ? G.logic.fitZoom(box.clientWidth, box.clientHeight - p.bottom, wholeZoom, map.getCenter().lat) : map.getZoom();
+      map.easeTo({ padding: p, zoom, duration: G.motion(300) });
+    },
     remove: g.remove,
   };
 }
@@ -444,7 +469,7 @@ function flatFace(node, trips) {
   const L = window.L;
   if (!L) {
     fill(node, el('p', { class: 'muted pad home-map-note' }, 'The map library did not load.'));
-    return { setBasemap() {}, ring() {}, you() {}, frame() {}, centre() {}, remove() {} };
+    return { setBasemap() {}, ring() {}, you() {}, frame() {}, centre() {}, inset() {}, remove() {} };
   }
   // preferCanvas: the trip pins (circle markers) share one canvas instead of
   // one SVG node each (perf pass, Dec 4). The ring and the accuracy circle
@@ -542,7 +567,8 @@ function tileBar(tiles, first) {
     for (const t of nodes) t.classList.toggle('is-current', t === current);
     for (const b of buttons) b.setAttribute('aria-pressed', String(b.dataset.tile === current.dataset.tile));
     if (!scroll || !sheet) return;
-    if (sheet.rest === 'collapsed') sheet.refresh();
+    if (sheet.rest === 'min') sheet.go('collapsed');   // grip only: raise it to show the picked tile
+    else if (sheet.rest === 'collapsed') sheet.refresh();
     else sheet.scroll.scrollTo({ top: Math.max(0, current.offsetTop - 8), behavior: 'smooth' });
   }
   selectTile(first, false);
@@ -590,7 +616,8 @@ export async function showHome() {
     content: [tiles], bar: tabs.bar,
     peek: () => { const t = tabs.current(); return t.offsetTop + t.offsetHeight + 6; },
     anchor: () => tabs.current(),
-    onRest: () => measurePad(),
+    minimal: true,
+    onRest: () => { measurePad(); if (homeMap && homeMap.inset) homeMap.inset(); },
   });
   page.append(sheet.node, tabs.bar);
   fill(app, page);

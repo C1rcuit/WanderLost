@@ -245,10 +245,14 @@ print(JSON.stringify(out));
 """ % {"js": JS, "trip": json.dumps(trip), "cats": json.dumps(settings.defaults()["categories"])})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout), {
-            "Quillan Field arrival": "airport", "Gullwing Inn (check-in)": "hotel", "Mossgate Market": "regular",
-            "Harbour wall walk": "regular", "Ferry to Lantern Point": "regular", "Old Signal Tower": "regular",
-            "Brindle Cove picnic": "regular", "Lantern Point Halt (coast railway)": "station",
-            "Check out": "hotel", "Quillan Field departure": "airport", "(idea in lodging)": "regular"})
+            "Haneda Airport arrival": "airport", "Example Stay Shinjuku (check-in)": "hotel", "Omoide Yokocho": "regular",
+            "Senso-ji": "regular", "Tokyo Skytree": "regular", "Shibuya Crossing": "regular", "Check out": "hotel",
+            "Tokyo Station (Shinkansen)": "station", "Kyoto Station": "station",
+            "Example Ryokan Higashiyama (check-in)": "hotel", "Gion evening walk": "regular",
+            "Fushimi Inari Taisha": "regular", "Kiyomizu-dera": "regular", "Nishiki Market": "regular",
+            "Arashiyama Bamboo Grove": "regular", "Kinkaku-ji": "regular", "Osaka Station": "station",
+            "Example Stay Namba (check-in)": "hotel", "Dotonbori": "regular", "Osaka Castle": "regular",
+            "Kuromon Market": "regular", "Kansai Airport departure": "airport", "(idea in lodging)": "regular"})
 
 
 @unittest.skipUnless(GJS, "gjs (a JavaScript runtime) is not installed")

@@ -202,7 +202,12 @@ a.btn { display: inline-block; text-decoration: none; } /* download links drawn 
    over it — a column along the left edge; on phones a shorter column that
    is the only scroller (see the last 600px block below). The Leaflet controls sit bottom
    right, clear of both. */
-body:has(> #app.home-page) { display: flex; flex-direction: column; height: 100vh; height: 100dvh; overflow: hidden; }
+/* The page is exactly the visible viewport: 100dvh (100vh where dvh is unknown). In a Safari
+   tab 100vh is the height with the toolbars hidden, so body's base min-height: 100vh would
+   push the page, and the sheet's bar at its foot, under the address bar; min-height: 0 drops it.
+   An installed PWA has no toolbar (vh = dvh there), so it lays out as before. */
+body:has(> #app.home-page) { display: flex; flex-direction: column; min-height: 0; height: 100vh; height: 100dvh;
+  overflow: hidden; }
 #app.home-page { flex: 1 1 auto; min-height: 0; }
 .home { position: relative; height: 100%; min-height: 420px; overflow: hidden; }
 .home-map { position: absolute; inset: 0; z-index: 0; }

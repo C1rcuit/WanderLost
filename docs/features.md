@@ -11,13 +11,17 @@ The top bar has three modes:
   and flights and the trips on the map. While a trip is under way it tracks today: with the
   browser's permission, it shows your own position on the map and gives directions to the next
   stop. Browsers give no position to a plain-HTTP page that is not `localhost`. On phones the
-  tiles become one scrolling column in a bottom sheet. Over 900px wide the globe opens filling
+  tiles become one scrolling column in a bottom sheet that rests at its summary, halfway or
+  fully open, and swipes on down to just its grip above the tile bar (map full screen); the
+  globe stays centred in the part of the map above the sheet, shrinking to fit there while it
+  is shown whole. The page is sized to the dynamic viewport (`100dvh`), so in a mobile browser
+  tab the tile bar sits above the browser's own toolbar. Over 900px wide the globe opens filling
   the map's height; at 900px and under it opens whole, as before. The Flights globe opens centred
   in the map beside its flight list rather than behind it (phones unchanged).
 - **Trips** lists the trips in two collapsible sections, *Upcoming / Active* and *Archived*,
   each trip with a large cover, its dates and a short summary, under a
   [stats strip](#stats-sunrise-and-sunset). *Import trip…* and *+ New trip* sit at the top, and
-  *Add sample trip* adds a fresh copy of the fictional sample.
+  *Add sample trip* adds a fresh copy of the sample trip (a week in Japan).
 - **Flights** is the [flight tracker](flights.md#flight-tracking).
 
 ## Trip view
@@ -122,7 +126,7 @@ flights, reservations, the checklist and the budget.
 ## Automatic cover
 
 When a trip is created, the app looks up one landscape photo of the place its name describes
-("Trip to Japan 2027" searches for *Japan*; "Italy & Greece" for *Italy Greece*, then *Italy*)
+("Trip to Japan 2027" searches for *Japan*; "Tokyo, Kyoto and Osaka", the sample trip's cities, for *Tokyo Kyoto Osaka*, then *Tokyo*)
 on Wikimedia Commons (no key; openly licensed), downloads it into the trip's own images folder
 1920 px wide (a standard Wikimedia size), and makes it the cover. It is only a starting default:
 it is set only while the trip has no cover, never over one you chose, and *Replace cover* /

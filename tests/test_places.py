@@ -1,8 +1,8 @@
 """Place search, reverse lookup, duplicate detection and the Wikipedia
 description fetch. The network is never touched: wanderlost.photos.http_get,
 the single network call that places.py also goes through, is replaced by
-PlacesNet, which answers from fixtures and records every request. Only
-fictional places are used (the sample's invented Isle of Quillan)."""
+PlacesNet, which answers from fixtures and records every request. Place
+names are real; every response is an invented fixture."""
 
 import json
 import os
@@ -20,31 +20,31 @@ STATIC_JS = os.path.join(os.path.dirname(places.__file__), "static", "js")
 
 OSM_LIGHT = {
     "place_id": 101, "osm_type": "node", "osm_id": 424242, "lat": "14.06", "lon": "-37.95",
-    "category": "man_made", "type": "lighthouse", "name": "Quillan Light",
-    "display_name": "Quillan Light, Lantern Point, Harbourtown, Isle of Quillan",
-    "address": {"man_made": "Quillan Light", "town": "Harbourtown", "country": "Isle of Quillan",
-                "country_code": "xq"},
-    "extratags": {"wikipedia": "en:Quillan Light"},
+    "category": "man_made", "type": "lighthouse", "name": "Inubosaki Lighthouse",
+    "display_name": "Inubosaki Lighthouse, Inubosaki, Choshi, Japan",
+    "address": {"man_made": "Inubosaki Lighthouse", "town": "Choshi", "country": "Japan",
+                "country_code": "jp"},
+    "extratags": {"wikipedia": "en:Inubosaki Lighthouse"},
 }
 OSM_INN = {
     "place_id": 102, "osm_type": "way", "osm_id": 77, "lat": "14.0001", "lon": "-38.0001",
-    "name": "", "display_name": "Gullwing Inn, 1 Quay Lane, Harbourtown, Isle of Quillan",
-    "address": {"village": "Harbourtown", "country_code": "XQ"}, "extratags": {},
+    "name": "", "display_name": "Example Inn, 1 Example Street, Choshi, Japan",
+    "address": {"village": "Choshi", "country_code": "JP"}, "extratags": {},
 }
-GOOGLE_LIGHT = {"id": "ChIJfictional-Light_01", "displayName": {"text": "Quillan Light"},
-                "formattedAddress": "Lantern Point, Harbourtown, Isle of Quillan",
+GOOGLE_LIGHT = {"id": "ChIJfictional-Light_01", "displayName": {"text": "Inubosaki Lighthouse"},
+                "formattedAddress": "Inubosaki, Choshi, Japan",
                 "location": {"latitude": 14.06, "longitude": -37.95}}
-GOOGLE_DETAILS = {"id": "ChIJfictional-Light_01", "formattedAddress": "Lantern Point, Harbourtown, Isle of Quillan",
+GOOGLE_DETAILS = {"id": "ChIJfictional-Light_01", "formattedAddress": "Inubosaki, Choshi, Japan",
                   "location": {"latitude": 14.06, "longitude": -37.95},
                   "addressComponents": [
-                      {"longText": "Harbourtown", "shortText": "Harbourtown", "types": ["locality", "political"]},
-                      {"longText": "Isle of Quillan", "shortText": "XQ", "types": ["country", "political"]}]}
+                      {"longText": "Choshi", "shortText": "Choshi", "types": ["locality", "political"]},
+                      {"longText": "Japan", "shortText": "JP", "types": ["country", "political"]}]}
 GEOCODE = {"status": "OK", "results": [{
-    "place_id": "ChIJfictional-Quay_02", "formatted_address": "1 Quay Lane, Harbourtown, Isle of Quillan",
+    "place_id": "ChIJfictional-Inn_02", "formatted_address": "1 Example Street, Choshi, Japan",
     "geometry": {"location": {"lat": 14.0, "lng": -38.0}},
-    "address_components": [{"long_name": "Harbourtown", "short_name": "Harbourtown", "types": ["locality"]},
-                           {"long_name": "Isle of Quillan", "short_name": "XQ", "types": ["country"]}]}]}
-EXTRACT = ("Quillan Light is a fictional lighthouse on Lantern Point. It was invented for tests.\n\n"
+    "address_components": [{"long_name": "Choshi", "short_name": "Choshi", "types": ["locality"]},
+                           {"long_name": "Japan", "short_name": "JP", "types": ["country"]}]}]}
+EXTRACT = ("Inubosaki Lighthouse stands on Cape Inubo. This extract was written for tests.\n\n"
            "It has never existed.")
 
 
@@ -88,12 +88,12 @@ class PlacesNet:
         if p.hostname and p.hostname.endswith(".wikipedia.org"):
             if q.get("generator") == "geosearch":
                 return self.json({"query": {"pages": [
-                    {"pageid": 7, "index": 1, "title": "Quillan Light", "coordinates": [{"lat": 14.06, "lon": -37.95}]},
+                    {"pageid": 7, "index": 1, "title": "Inubosaki Lighthouse", "coordinates": [{"lat": 14.06, "lon": -37.95}]},
                     {"pageid": 8, "index": 2, "title": "Somewhere Far (fictional)", "coordinates": [{"lat": 14.3, "lon": -38.3}]}]}})
             if "extracts" in q.get("prop", ""):
                 if self.wiki_pages is not None:
                     return self.json({"query": {"pages": self.wiki_pages}})
-                title = q.get("titles") or "Quillan Light"
+                title = q.get("titles") or "Inubosaki Lighthouse"
                 return self.json({"query": {"pages": [{
                     "pageid": 7, "title": title, "extract": EXTRACT,
                     "fullurl": "https://%s/wiki/%s" % (p.hostname, urllib.parse.quote(title.replace(" ", "_")))}]}})
@@ -142,28 +142,28 @@ class PlacesBase(Base):
 class OsmProviderTests(PlacesBase):
     def test_osm_is_the_default_and_google_is_never_contacted(self):
         self.assertEqual(self.ok("GET", "/api/config")["place_source"], "osm")
-        d = self.search(q="Quillan Light")
+        d = self.search(q="Inubosaki Lighthouse")
         self.assertEqual(d["provider"], "osm")
         self.assertEqual(self.fake.hosts(), {"nominatim.openstreetmap.org"})
         url, headers, _ = self.fake.calls[0]
         self.assertNotIn("key", urllib.parse.parse_qs(urllib.parse.urlsplit(url).query))
 
     def test_search_results_are_parsed(self):
-        d = self.search(q="Quillan Light", lat="14.0", lng="-38.0")
+        d = self.search(q="Inubosaki Lighthouse", lat="14.0", lng="-38.0")
         light, inn = d["results"]
         self.assertEqual(light["id"], "osm:N424242")
-        self.assertEqual(light["name"], "Quillan Light")
+        self.assertEqual(light["name"], "Inubosaki Lighthouse")
         self.assertEqual(light["address"], OSM_LIGHT["display_name"])
-        self.assertEqual(light["locality"], "Harbourtown")
-        self.assertEqual(light["country_code"], "XQ")
+        self.assertEqual(light["locality"], "Choshi")
+        self.assertEqual(light["country_code"], "JP")
         self.assertEqual((light["lat"], light["lng"]), (14.06, -37.95))
-        self.assertEqual(light["wikipedia"], "en:Quillan Light")
+        self.assertEqual(light["wikipedia"], "en:Inubosaki Lighthouse")
         self.assertTrue(light["complete"])
         self.assertTrue(8400 < light["distance_m"] < 8800, light["distance_m"])  # 6.7 km N, 5.4 km E
         # No name: the first part of the display name; a village counts as the locality.
         self.assertEqual(inn["id"], "osm:W77")
-        self.assertEqual(inn["name"], "Gullwing Inn")
-        self.assertEqual(inn["locality"], "Harbourtown")
+        self.assertEqual(inn["name"], "Example Inn")
+        self.assertEqual(inn["locality"], "Choshi")
         self.assertEqual(inn["wikipedia"], "")
         self.assertLess(inn["distance_m"], 20)
 
@@ -185,14 +185,14 @@ class OsmProviderTests(PlacesBase):
 
     def test_reverse_and_details(self):
         d = self.ok("GET", "/api/places/reverse?lat=14.0001&lng=-38.0001")
-        self.assertEqual(d["result"]["name"], "Gullwing Inn")
+        self.assertEqual(d["result"]["name"], "Example Inn")
         self.assertEqual(d["result"]["address"], OSM_INN["display_name"])
         q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.fake.calls[-1][0]).query))
         self.assertEqual((q["lat"], q["lon"]), ("14.000100", "-38.000100"))
         self.fake.reverse = {"error": "Unable to geocode"}
         self.assertIsNone(self.ok("GET", "/api/places/reverse?lat=14.5&lng=-38.5")["result"])
         d = self.ok("GET", "/api/places/details?id=osm:N424242")
-        self.assertEqual(d["result"]["name"], "Quillan Light")
+        self.assertEqual(d["result"]["name"], "Inubosaki Lighthouse")
         self.assertIn("osm_ids=N424242", self.fake.calls[-1][0])
 
     def test_validation(self):
@@ -245,7 +245,7 @@ class OsmProviderTests(PlacesBase):
         self.net(PlacesNet(osm={"not": "a list"}))
         self.assertEqual(self.req("GET", "/api/places/search?q=a")[0], 502)
         self.net(PlacesNet(osm=[{"lat": "nope"}, "junk", OSM_LIGHT]))
-        self.assertEqual([r["name"] for r in self.search(q="b")["results"]], ["Quillan Light"])
+        self.assertEqual([r["name"] for r in self.search(q="b")["results"]], ["Inubosaki Lighthouse"])
 
 
 class GoogleProviderTests(PlacesBase):
@@ -258,7 +258,7 @@ class GoogleProviderTests(PlacesBase):
         cfg = self.ok("GET", "/api/config")
         self.assertEqual(cfg["place_source"], "google")
         self.assertNoKey(cfg)
-        d = self.search(q="Quillan Light", lat="14.0", lng="-38.0")
+        d = self.search(q="Inubosaki Lighthouse", lat="14.0", lng="-38.0")
         self.assertEqual(d["provider"], "google")
         self.assertNoKey(d)
         self.assertNoKey(self.ok("GET", "/api/places/details?id=google:ChIJfictional-Light_01"))
@@ -267,34 +267,34 @@ class GoogleProviderTests(PlacesBase):
         self.assertEqual(self.fake.hosts(), {"places.googleapis.com", "maps.googleapis.com"})
 
     def test_text_search_then_details(self):
-        d = self.search(q="Quillan Light", lat="14.0", lng="-38.0")
+        d = self.search(q="Inubosaki Lighthouse", lat="14.0", lng="-38.0")
         (r,) = d["results"]
-        self.assertEqual((r["id"], r["name"], r["complete"]), ("google:ChIJfictional-Light_01", "Quillan Light", False))
+        self.assertEqual((r["id"], r["name"], r["complete"]), ("google:ChIJfictional-Light_01", "Inubosaki Lighthouse", False))
         self.assertEqual((r["lat"], r["lng"]), (14.06, -37.95))
         self.assertIn("distance_m", r)
         url, headers, body = self.fake.calls[-1]
         self.assertEqual(url, places.GOOGLE_TEXT_SEARCH)
         self.assertEqual(headers["X-Goog-FieldMask"], "places.id,places.displayName,places.formattedAddress,places.location")
         sent = json.loads(body)
-        self.assertEqual(sent["textQuery"], "Quillan Light")
+        self.assertEqual(sent["textQuery"], "Inubosaki Lighthouse")
         self.assertEqual(sent["locationBias"]["circle"]["center"], {"latitude": 14.0, "longitude": -38.0})
-        self.search(q="Quillan Light", lat="14.0", lng="-38.0", nearby="1")
+        self.search(q="Inubosaki Lighthouse", lat="14.0", lng="-38.0", nearby="1")
         self.assertIn("locationRestriction", json.loads(self.fake.calls[-1][2]))
         d = self.ok("GET", "/api/places/details?id=" + r["id"])["result"]
-        self.assertEqual((d["locality"], d["country_code"], d["complete"]), ("Harbourtown", "XQ", True))
+        self.assertEqual((d["locality"], d["country_code"], d["complete"]), ("Choshi", "JP", True))
         url, headers, _ = self.fake.calls[-1]
         self.assertEqual(url, "https://places.googleapis.com/v1/places/ChIJfictional-Light_01")
         self.assertEqual(headers["X-Goog-FieldMask"], "id,formattedAddress,location,addressComponents")
 
     def test_google_answers_are_not_cached(self):
-        self.search(q="Quillan Light")
-        self.search(q="Quillan Light")
+        self.search(q="Inubosaki Lighthouse")
+        self.search(q="Inubosaki Lighthouse")
         self.assertEqual(len(self.fake.calls), 2)
 
     def test_reverse_geocoding(self):
         r = self.ok("GET", "/api/places/reverse?lat=14&lng=-38")["result"]
         self.assertEqual((r["address"], r["locality"], r["country_code"]),
-                         ("1 Quay Lane, Harbourtown, Isle of Quillan", "Harbourtown", "XQ"))
+                         ("1 Example Street, Choshi, Japan", "Choshi", "JP"))
         url = self.fake.calls[-1][0]
         self.assertTrue(url.startswith(places.GOOGLE_GEOCODE + "?"))
         self.fake.geocode = {"status": "ZERO_RESULTS", "results": []}
@@ -328,49 +328,49 @@ class DuplicateTests(unittest.TestCase):
         return dict(id=eid, title=title, lat=lat, lng=lng, **kw)
 
     def test_same_or_near_identical_name(self):
-        new = self.e("n", "The Old Signal Tower", 14.2, -38.2)
-        others = [self.e("a", "Old Signal Tower", 14.0, -38.0),      # far, same name once normalised
-                  self.e("b", "Old Signal Towr", 14.1, -38.1),       # far, one typo (8+ chars)
-                  self.e("c", "Brindle Cove picnic", 14.3, -38.3)]   # far, unrelated
+        new = self.e("n", "The Tokyo Tower", 14.2, -38.2)
+        others = [self.e("a", "Tokyo Tower", 14.0, -38.0),      # far, same name once normalised
+                  self.e("b", "Tokyo Towr", 14.1, -38.1),            # far, one typo (8+ chars)
+                  self.e("c", "Yoyogi Park picnic", 14.3, -38.3)]   # far, unrelated
         found = places.find_duplicates(new, others)
         self.assertEqual([(f["id"], f["reason"]) for f in found], [("a", "name"), ("b", "name")])
 
     def test_names_compare_title_and_place_name_without_accents(self):
-        new = self.e("n", "Lunch", 14.2, -38.2, place_name="Café Mossgate")
-        other = self.e("a", "Cafe Mossgate", 14.0, -38.0)
+        new = self.e("n", "Lunch", 14.2, -38.2, place_name="Café Nishiki")
+        other = self.e("a", "Cafe Nishiki", 14.0, -38.0)
         self.assertEqual(places.find_duplicates(new, [other])[0]["reason"], "name")
 
     def test_short_names_need_an_exact_match(self):
         self.assertTrue(places.similar_names("Pier", "pier!"))
         self.assertFalse(places.similar_names("Pier", "Pies"))
-        self.assertFalse(places.similar_names("Harbour walk", "Harbour wall stroll"))
+        self.assertFalse(places.similar_names("Harbour walk", "Sumida riverside stroll"))
 
     def test_distance_under_100_m(self):
         new = self.e("n", "Lunch spot", 14.0, -38.0)
-        near = self.e("a", "Mossgate Market", 14.0006, -38.0)   # about 67 m north
-        far = self.e("b", "Harbour wall", 14.0012, -38.0)       # about 133 m north
+        near = self.e("a", "Nishiki Market", 14.0006, -38.0)   # about 67 m north
+        far = self.e("b", "Sumida riverside", 14.0012, -38.0)       # about 133 m north
         found = places.find_duplicates(new, [near, far])
         self.assertEqual([(f["id"], f["reason"]) for f in found], [("a", "distance")])
         self.assertTrue(60 < found[0]["distance_m"] < 75)
-        both = places.find_duplicates(self.e("n", "Mossgate Market", 14.0, -38.0), [near])
+        both = places.find_duplicates(self.e("n", "Nishiki Market", 14.0, -38.0), [near])
         self.assertEqual(both[0]["reason"], "both")
 
     def test_unpinned_and_self_are_ignored(self):
-        new = self.e("n", "Mossgate Market")
-        self.assertEqual(places.find_duplicates(new, [self.e("n", "Mossgate Market"),
-                                                      self.e("a", "Mossgate Market", None, None)]), [])
+        new = self.e("n", "Nishiki Market")
+        self.assertEqual(places.find_duplicates(new, [self.e("n", "Nishiki Market"),
+                                                      self.e("a", "Nishiki Market", None, None)]), [])
         self.assertEqual(places.find_duplicates(self.e("n", "X", None, None), [self.e("a", "X")]), [])
 
     CASES = [
-        ({"id": "n", "title": "The Old Signal Tower", "lat": 14.2, "lng": -38.2},
-         [{"id": "a", "title": "Old Signal Tower", "lat": 14.0, "lng": -38.0},
-          {"id": "b", "title": "Old Signal Towr", "lat": 14.1, "lng": -38.1},
-          {"id": "c", "title": "Brindle Cove picnic", "lat": 14.3, "lng": -38.3}]),
-        ({"id": "n", "title": "Lunch", "place_name": "Café Mossgate", "lat": 14.2, "lng": -38.2},
-         [{"id": "a", "title": "Cafe Mossgate", "lat": 14.0, "lng": -38.0}]),
+        ({"id": "n", "title": "The Tokyo Tower", "lat": 14.2, "lng": -38.2},
+         [{"id": "a", "title": "Tokyo Tower", "lat": 14.0, "lng": -38.0},
+          {"id": "b", "title": "Tokyo Towr", "lat": 14.1, "lng": -38.1},
+          {"id": "c", "title": "Yoyogi Park picnic", "lat": 14.3, "lng": -38.3}]),
+        ({"id": "n", "title": "Lunch", "place_name": "Café Nishiki", "lat": 14.2, "lng": -38.2},
+         [{"id": "a", "title": "Cafe Nishiki", "lat": 14.0, "lng": -38.0}]),
         ({"id": "n", "title": "Lunch spot", "lat": 14.0, "lng": -38.0},
-         [{"id": "a", "title": "Mossgate Market", "lat": 14.0006, "lng": -38.0},
-          {"id": "b", "title": "Harbour wall", "lat": 14.0012, "lng": -38.0},
+         [{"id": "a", "title": "Nishiki Market", "lat": 14.0006, "lng": -38.0},
+          {"id": "b", "title": "Sumida riverside", "lat": 14.0012, "lng": -38.0},
           {"id": "n", "title": "Lunch spot", "lat": 14.0, "lng": -38.0},
           {"id": "d", "title": "Lunch spot", "lat": None, "lng": None}]),
         ({"id": "n", "title": "Pier", "lat": 14.0, "lng": -38.0}, [{"id": "a", "title": "Pies", "lat": 14.5, "lng": -38.5}]),
@@ -423,13 +423,13 @@ class DescriptionTests(PlacesBase):
         return [e for d in self.disk(slug)["days"] for e in d["entries"] if e["id"] == eid][0]
 
     def test_fetch_by_coordinates_fills_description_not_notes(self):
-        slug, e = self.entry(title="Quillan Light", lat=14.06, lng=-37.95, notes="My own words.")
+        slug, e = self.entry(title="Inubosaki Lighthouse", lat=14.06, lng=-37.95, notes="My own words.")
         d = self.fetch(slug, e["id"])
         self.assertEqual(d["result"]["status"], "fetched")
-        self.assertEqual(d["result"]["title"], "Quillan Light")
+        self.assertEqual(d["result"]["title"], "Inubosaki Lighthouse")
         s = self.stored(slug, e["id"])
         self.assertEqual(s["description"], EXTRACT)
-        self.assertEqual(s["description_source"], "https://en.wikipedia.org/wiki/Quillan_Light")
+        self.assertEqual(s["description_source"], "https://en.wikipedia.org/wiki/Inubosaki_Lighthouse")
         self.assertEqual(s["notes"], "My own words.")
         self.assertEqual(self.fake.hosts(), {"en.wikipedia.org"})
         q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.fake.calls[-1][0]).query))
@@ -437,26 +437,26 @@ class DescriptionTests(PlacesBase):
 
     def test_fetch_by_title_uses_that_wiki(self):
         slug, e = self.entry(title="Lighthouse", notes="Keep me")
-        d = self.fetch(slug, e["id"], {"wikipedia": "pt:Farol de Quillan"})
+        d = self.fetch(slug, e["id"], {"wikipedia": "pt:Farol de Inubosaki"})
         self.assertEqual(d["result"]["status"], "fetched")
         self.assertEqual(self.fake.hosts(), {"pt.wikipedia.org"})
         s = self.stored(slug, e["id"])
-        self.assertEqual(s["description_source"], "https://pt.wikipedia.org/wiki/Farol_de_Quillan")
+        self.assertEqual(s["description_source"], "https://pt.wikipedia.org/wiki/Farol_de_Inubosaki")
         self.assertEqual(s["notes"], "Keep me")
 
     def test_unsaved_location_can_be_sent_in_the_body(self):
         slug, e = self.entry(title="Lighthouse")
         self.assertEqual(self.req("POST", "/api/trips/%s/entries/%s/fetch-description" % (slug, e["id"]), {})[0], 400)
-        d = self.fetch(slug, e["id"], {"lat": 14.06, "lng": -37.95, "name": "Quillan Light"})
+        d = self.fetch(slug, e["id"], {"lat": 14.06, "lng": -37.95, "name": "Inubosaki Lighthouse"})
         self.assertEqual(d["result"]["status"], "fetched")
         self.assertIsNone(self.stored(slug, e["id"])["lat"])   # only the description is written
         self.assertEqual(self.req("POST", "/api/trips/%s/entries/%s/fetch-description" % (slug, e["id"]),
                                   {"lat": 99, "lng": 0})[0], 400)
 
     def test_nothing_found_or_failure_leaves_the_entry_alone(self):
-        slug, e = self.entry(title="Quillan Light", lat=14.06, lng=-37.95, description="Old text")
+        slug, e = self.entry(title="Inubosaki Lighthouse", lat=14.06, lng=-37.95, description="Old text")
         before = self.stored(slug, e["id"])
-        self.fake.wiki_pages = [{"pageid": 7, "title": "Quillan (disambiguation)", "extract": "May refer to:",
+        self.fake.wiki_pages = [{"pageid": 7, "title": "Inubosaki (disambiguation)", "extract": "May refer to:",
                                  "pageprops": {"disambiguation": ""}}]
         self.assertEqual(self.fetch(slug, e["id"])["result"]["status"], "none")
         self.net(PlacesNet(fail=photos.FetchError("could not reach the photo source (timed out)")))
